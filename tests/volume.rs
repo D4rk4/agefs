@@ -879,3 +879,64 @@ fn nt_failed_last_close_does_not_forget_handle_or_publish_unlink() {
     let v = mount(nt.into_volume().into_device().power_cut()).unwrap();
     assert_eq!(v.lookup(b"/dir/name"), Ok(id));
 }
+#[test]
+fn nt_share_delete_and_bad_stream_types() {
+    use agefs::windows::{Disposition::Existing, Fault, Session};
+    let mut v = format(64, Policy::Off);
+    v.transaction(0, |t| {
+        let id = t.create(b"/owner", false, 0, 0, 0)?;
+        t.create_stream(id, b"ads")
+    })
+    .unwrap();
+    let table = nt_table();
+    let mut nt = Session::new(v, &table);
+    let base = wide(r"\owner");
+    let named = wide(r"\owner:ads");
+    for p in [
+        r"\owner:ads:$INDEX_ALLOCATION",
+        r"\owner:ads:$DATA:more",
+        r"\owner::$BAD",
+    ] {
+        assert_eq!(
+            nt.open(&wide(p), 1, 7, Existing, 1),
+            Err(Fault::Fs(Error::Unsupported))
+        );
+    }
+    let h = nt.open(&base, 0x10000, 7, Existing, 2).unwrap();
+    assert_ne!(h, 0, "null is never a handle");
+    let meta = nt.open(&named, 0x80, 0, Existing, 2).unwrap();
+    nt.close(h, 2).unwrap();
+    let h = nt.open(&base, 0x10000, 7, Existing, 3).unwrap();
+    nt.close(meta, 3).unwrap();
+    nt.close(h, 3).unwrap();
+}
+#[test]
+fn reject_malformed_compressed_record_with_valid_digest() {
+    let mut v = format(64, Policy::Zle);
+    v.transaction(1, |t| {
+        let id = t.create(b"/x", false, 0, 0, 0)?;
+        t.write(id, 0, b"start")
+    })
+    .unwrap();
+    let mut d = v.into_device();
+    let slot = if u64at(&d, 8) > u64at(&d, BLOCK + 8) {
+        0
+    } else {
+        1
+    };
+    let index = u64at(&d, slot * BLOCK + 128);
+    let page = u64at(&d, index * BLOCK + 40);
+    let entry = page * BLOCK + 16 + 56 + 10 + 56;
+    let block = u64at(&d, entry + 8);
+    assert_eq!(d.stable[entry + 20], 2);
+    d.stable[block * BLOCK] = 0x7f;
+    d.stable[entry + 16..entry + 20].copy_from_slice(&1u32.to_le_bytes());
+    let digest = agefs::integrity::hash(&[0x7f]);
+    d.stable[entry + 21..entry + 53].copy_from_slice(&digest);
+    block_digest(&mut d, page, index * BLOCK + 48);
+    block_digest(&mut d, index, slot * BLOCK + 136);
+    reseal(&mut d, slot);
+    let mut fast = Volume::open(d.clone(), 64, Limits::WYSE, false).unwrap();
+    assert_eq!(fast.read(2, 0, &mut [0; 5]), Err(Error::Corrupt));
+    assert!(!mount(d).unwrap().healthy());
+}

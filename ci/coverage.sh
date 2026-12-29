@@ -29,4 +29,14 @@ args=[*objects,'-instr-profile',str(db),'-ignore-filename-regex=/(tests|vendor|r
 for mode,filename,opts in [('export','lcov.info',['-format=lcov']),('report','report.txt',[]),('show','lines.txt',['-show-line-counts-or-regions'])]:
  with open('coverage/'+filename,'w') as f:subprocess.run([cov,mode,*args,*opts],stdout=f,check=True)
 print(open('coverage/report.txt').read())
+summary=json.loads(subprocess.check_output([cov,'export',*args,'-summary-only']))['data'][0]
+with open('coverage/summary.json','w') as f:json.dump(summary,f,indent=2)
+missed=False
+for item in summary['files']:
+ for key in ['functions','lines']:
+  metric=item['summary'][key]
+  if metric['covered']!=metric['count']:
+   missed=True
+   print(item['filename'],key,metric['covered'],metric['count'])
+if missed:sys.exit('Incomplete source line or function coverage. See coverage/lines.txt')
 PY

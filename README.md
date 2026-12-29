@@ -7,7 +7,7 @@ No project license has been selected. Third-party BLAKE3 code retains its
 [license](vendor/blake3/LICENSE_CC0).
 
 [Debian 13 build](https://github.com/D4rk4/agefs/actions/workflows/debian.yml) ·
-[Usage and recovery](AGE2.md) · [Windows behavior and gaps](NTFS2000.md) · [I/O planning](IO.md) · [Tests](tests)
+[Usage and recovery](AGE2.md) · [Windows behavior and gaps](NTFS2000.md) · [I/O planning](IO.md) · [Tests](tests) · [Verification](QUALITY.md)
 
 The default no_std build keeps the original [AGE1 record lab](FORMAT.md).
 Enable volume for AGE2 with alloc. The POSIX tools use host-zstd. The optional

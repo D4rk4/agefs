@@ -64,20 +64,28 @@ const fn table() -> [u32; 256] {
 static CRC: [u32; 256] = table();
 /// Legacy AGE0 checksum for comparison only. AGE1 never uses this for integrity.
 pub fn crc32c(data: &[u8]) -> u32 {
+    crc_engine(data, true)
+}
+#[cfg(target_arch = "x86_64")]
+fn has_crc() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static MODE: AtomicU8 = AtomicU8::new(0);
+    let mut mode = MODE.load(Relaxed);
+    if mode == 0 {
+        // SAFETY: CPUID leaf 1 is supported on x86-64. Rust 1.85 marks this unsafe.
+        #[allow(unused_unsafe)]
+        let leaf = unsafe { core::arch::x86_64::__cpuid(1) };
+        // Zero means uninitialized. Cache 1 for software, 2 for SSE4.2.
+        mode = 1 + u8::from(leaf.ecx & (1 << 20) != 0);
+        MODE.store(mode, Relaxed);
+    }
+    mode == 2
+}
+fn crc_engine(data: &[u8], _accelerated: bool) -> u32 {
     let mut c = !0u32;
     #[cfg(target_arch = "x86_64")]
     let data = {
-        use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
-        static MODE: AtomicU8 = AtomicU8::new(0);
-        let mut mode = MODE.load(Relaxed);
-        if mode == 0 {
-            // SAFETY: CPUID leaf 1 is supported on x86-64. Rust 1.85 marks this unsafe.
-            #[allow(unused_unsafe)]
-            let leaf = unsafe { core::arch::x86_64::__cpuid(1) };
-            mode = if leaf.ecx & (1 << 20) != 0 { 2 } else { 1 };
-            MODE.store(mode, Relaxed);
-        }
-        if mode == 2 {
+        if _accelerated && has_crc() {
             let words = data.chunks_exact(8);
             let tail = words.remainder();
             let mut sum = c as u64;

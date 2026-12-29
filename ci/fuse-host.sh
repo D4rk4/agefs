@@ -29,5 +29,6 @@ apt-get install -y --no-install-recommends gcc >/dev/null
 gcov -b -c -o coverage tests/fuse_callbacks.c > coverage/gcov.txt
 cat coverage/gcov.txt
 mv fuse.c.gcov coverage/
-grep "#####" coverage/fuse.c.gcov || true
+test -s coverage/fuse.c.gcov
+if grep -E "#####|=====" coverage/fuse.c.gcov; then exit 1; fi
 rm -f coverage/fuse_callbacks.o'

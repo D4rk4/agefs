@@ -15,3 +15,10 @@ fn crc_table_matches_scalar_polynomial() {
         assert_eq!(CRC[byte], v);
     }
 }
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn crc_fallback_matches_detector() {
+    for data in [b"123456789".as_slice(), b"", &[33; 40]] {
+        assert_eq!(crc_engine(data, false), crc32c(data));
+    }
+}

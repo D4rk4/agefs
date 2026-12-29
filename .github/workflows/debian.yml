@@ -13,6 +13,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Verify source identity and record the build revision
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code HEAD
+          mkdir -p dist
+          git show -s --format='commit %H%ntree %T%nauthor-date %aI%ncommit-date %cI' HEAD | tee dist/SOURCE
+          git cat-file -s HEAD
       - name: Debian 13 build, installation, power cuts and LLVM coverage
         run: |
           docker run --rm -e EXPORT_FUSE=1 -e GITHUB_SHA -v "$PWD:/src" -w /src debian:13-slim sh ci/debian.sh
