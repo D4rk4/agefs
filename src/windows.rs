@@ -13,9 +13,32 @@ pub const READ: u8 = 1;
 pub const WRITE: u8 = 2;
 pub const DELETE: u8 = 4;
 impl Open {
+    /// Input is the desired NT access mask after generic rights expansion.
+    /// Attribute-only and security-only handles do not join share accounting.
+    pub fn from_nt(rights: u32, share: u8) -> Self {
+        const READ_OR_EXECUTE: u32 = 0x21;
+        const WRITE_OR_APPEND: u32 = 0x06;
+        const DELETE_OBJECT: u32 = 0x0001_0000;
+        let mut access = 0;
+        for (mask, class) in [
+            (READ_OR_EXECUTE, READ),
+            (WRITE_OR_APPEND, WRITE),
+            (DELETE_OBJECT, DELETE),
+        ] {
+            if rights & mask != 0 {
+                access |= class;
+            }
+        }
+        Self {
+            access,
+            share: share & (READ | WRITE | DELETE),
+        }
+    }
     /// Reduced access classes after mapping NT desired access. Check every open.
     pub fn compatible(self, other: Self) -> bool {
-        self.access & !other.share == 0 && other.access & !self.share == 0
+        self.access == 0
+            || other.access == 0
+            || (self.access & !other.share == 0 && other.access & !self.share == 0)
     }
 }
 /// Compare single UTF-16 components using a versioned volume upcase table.

@@ -266,3 +266,7 @@ impl<D: Device> Volume<D> {
         self.dev.flush().inspect_err(|_| self.stopped = true)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/internal/volume.rs"]
+mod tests;

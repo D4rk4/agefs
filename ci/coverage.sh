@@ -25,7 +25,7 @@ for line in (base/'build.json').read_text().splitlines():
 assert objects
 db=base/'db.profdata'
 subprocess.run([prof,'merge','-sparse',*base.glob('*.profraw'),'-o',db],check=True)
-args=[*objects,'-instr-profile',str(db),'-ignore-filename-regex=/(tests|vendor|rustc|examples)/']
+args=[*objects,'-instr-profile',str(db),'-ignore-filename-regex=/(tests|vendor|rustc|rustc-[^/]+|examples)/']
 for mode,filename,opts in [('export','lcov.info',['-format=lcov']),('report','report.txt',[]),('show','lines.txt',['-show-line-counts-or-regions'])]:
  with open('coverage/'+filename,'w') as f:subprocess.run([cov,mode,*args,*opts],stdout=f,check=True)
 print(open('coverage/report.txt').read())

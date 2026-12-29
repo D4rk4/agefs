@@ -121,6 +121,12 @@ static int af_times(const char *p,const struct timespec ts[2],struct fuse_file_i
 static void *af_init(struct fuse_conn_info *connection,struct fuse_config *config) {
     (void)connection;
     config->use_ino=1;
+    // High-level FUSE may cache aliases as separate nodes. Until the low-level
+    // invalidation path exists, always revalidate attributes and file data.
+    config->attr_timeout=0;
+    config->entry_timeout=0;
+    config->negative_timeout=0;
+    config->direct_io=1;
     return session;
 }
 static const struct fuse_operations ops={

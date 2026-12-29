@@ -330,3 +330,35 @@ fn zone_granularity_cannot_advance_a_pending_barrier() {
     );
     assert_eq!(z.pointer(), Some(2));
 }
+#[test]
+fn empty_and_backpressured_queues() {
+    let mut z = Zone::reported(1, 1, 1, 1).unwrap();
+    let zero = Limits {
+        depth: 0,
+        ..Limits::SMR
+    };
+    assert_eq!(
+        z.append(&[], Limits::SMR, |_| panic!()),
+        Ok(Batch::default())
+    );
+    assert_eq!(
+        z.append(&[write(1)], zero, |_| panic!()),
+        Ok(Batch::default())
+    );
+    for invalid in [
+        Limits {
+            segments: 0,
+            ..Limits::SMR
+        },
+        Limits {
+            blocks: 0,
+            ..Limits::WYSE
+        },
+    ] {
+        assert_eq!(
+            plan(&[write(2)], &mut [Run::default()], invalid),
+            Err(Error::Invalid)
+        );
+    }
+    assert!(FreshExtent::new(1, 0).is_err());
+}
