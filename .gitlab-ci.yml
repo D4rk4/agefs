@@ -1,0 +1,11 @@
+debian13-amd64:
+  image: debian:13-slim
+  stage: test
+  script:
+    - sh ci/debian.sh
+  artifacts:
+    name: agefs-debian13-amd64-$CI_COMMIT_SHORT_SHA
+    paths:
+      - dist/
+      - coverage/
+    expire_in: 14 days

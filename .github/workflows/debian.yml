@@ -1,0 +1,33 @@
+name: AgeFS Debian 13
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  amd64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Debian 13 build, power cuts and live FUSE tests
+        run: |
+          test -c /dev/fuse || sudo modprobe fuse
+          docker run --rm --device /dev/fuse --cap-add SYS_ADMIN \
+            -e REQUIRE_FUSE=1 -e GITHUB_SHA -v "$PWD:/src" -w /src \
+            debian:13-slim sh ci/debian.sh
+      - name: Package and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: agefs-debian13-amd64
+          path: dist/
+          if-no-files-found: error
+      - name: Coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agefs-coverage
+          path: coverage/
