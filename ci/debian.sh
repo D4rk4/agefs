@@ -22,7 +22,7 @@ done
 cc -std=c11 -O2 -Wall -Wextra -Werror $(pkg-config --cflags fuse3) host/fuse.c \
     host/target/release/libagefs_host.a $(pkg-config --libs fuse3) -lzstd -ldl -lpthread -lm -o "$pkg/usr/bin/agefs-fuse"
 strip --strip-unneeded "$pkg/usr/bin/agefs-fuse" "$pkg/usr/sbin/"*.agefs
-cp README.md AGE2.md vendor/blake3/LICENSE_CC0 "$pkg/usr/share/doc/agefs/"
+cp README.md AGE2.md NTFS2000.md vendor/blake3/LICENSE_CC0 "$pkg/usr/share/doc/agefs/"
 version="0.1.0~exp+${GITHUB_SHA:-${CI_COMMIT_SHORT_SHA:-local}}"
 # Resolve the exact SONAME package names in the build distribution.
 mkdir "$root/debian"

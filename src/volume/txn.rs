@@ -2,9 +2,9 @@ use super::*;
 
 pub struct Transaction<'a, D> {
     dev: &'a mut D,
-    state: State,
-    dirty: BTreeMap<(u64, u64), Vec<u8>>,
-    now: i64,
+    pub(super) state: State,
+    pub(super) dirty: BTreeMap<(u64, u64), Vec<u8>>,
+    pub(super) now: i64,
     unit: usize,
 }
 
@@ -78,20 +78,26 @@ impl<D: Device> Transaction<'_, D> {
         if self.state.directory(p)?.contains_key(name) {
             return Err(Error::Exists);
         }
+        let kind = if directory { DIRECTORY } else { REGULAR };
+        let id = self.allocate(kind | (mode & 0o7777), uid, gid)?;
+        self.attach(p, name, id)?;
+        Ok(id)
+    }
+    pub(super) fn allocate(&mut self, mode: u32, uid: u32, gid: u32) -> Result<u64> {
         let id = self.state.next;
         self.state.next = id.checked_add(1).ok_or(Error::Exhausted)?;
-        let kind = if directory { DIRECTORY } else { REGULAR };
-        self.state.nodes.insert(
-            id,
-            Arc::new(Node::new(id, kind | (mode & 0o7777), uid, gid, self.now)),
-        );
-        self.attach(p, name, id)?;
+        self.state
+            .nodes
+            .insert(id, Arc::new(Node::new(id, mode, uid, gid, self.now)));
         Ok(id)
     }
     pub fn link(&mut self, id: u64, path: &[u8]) -> Result<()> {
         let (p, name) = self.parent(path)?;
         if self.state.directory(p)?.contains_key(name) {
             return Err(Error::Exists);
+        }
+        if self.state.hidden(id) {
+            return Err(Error::Invalid);
         }
         let n = self.state.edit(id)?;
         if n.attr.directory() {
@@ -116,8 +122,7 @@ impl<D: Device> Transaction<'_, D> {
             return Err(Error::NotEmpty);
         }
         if directory || n.attr.links == 1 {
-            self.state.nodes.remove(&id);
-            self.dirty.retain(|(owner, _), _| *owner != id);
+            self.discard_file(id);
         } else {
             let n = self.state.edit(id)?;
             n.attr.links -= 1;
@@ -193,13 +198,21 @@ impl<D: Device> Transaction<'_, D> {
         }
         Ok(self.dirty.get_mut(&key).unwrap())
     }
-    fn resize(&mut self, id: u64, size: u64) -> Result<()> {
+    pub(super) fn touch(&mut self, id: u64) -> Result<()> {
         let a = &mut self.state.edit(id)?.attr;
-        a.size = size;
+
         a.ctime = self.now;
         a.mtime = self.now;
         a.mode &= !0o6000;
         Ok(())
+    }
+    fn resize(&mut self, id: u64, size: u64) -> Result<()> {
+        let n = self.state.edit(id)?;
+        n.attr.size = size;
+        if let Some(owner) = n.owner {
+            self.touch(owner)?;
+        }
+        self.touch(id)
     }
     pub fn write(&mut self, id: u64, offset: u64, src: &[u8]) -> Result<()> {
         let a = self.state.node(id)?.attr;

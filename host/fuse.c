@@ -17,7 +17,7 @@ struct request {
     uint32_t mode, uid, gid, links;
 };
 enum command { ATTR, SPACE, SYNC, READ, WRITE, CREATE, MKDIR, UNLINK, RMDIR,
-               RENAME, LINK, TRUNCATE, CHMOD, CHOWN, UTIMENS };
+               RENAME, LINK, TRUNCATE, CHMOD, CHOWN, UTIMENS, GETX, LISTX, SETX, REMOVEX };
 extern int age_open(const char *, int, int, void **);
 extern void age_close(void *);
 extern int age_call(void *, int, struct request *);
@@ -118,6 +118,18 @@ static int af_times(const char *p,const struct timespec ts[2],struct fuse_file_i
         __builtin_add_overflow(n,t.tv_nsec,&n)) return -EOVERFLOW;
     return CALL(UTIMENS,.path=p,.id=handle(fi),.mtime=n);
 }
+static int af_getx(const char *p,const char *name,char *buf,size_t n) {
+    return CALL(GETX,.path=p,.second=name,.buffer=buf,.size=n);
+}
+static int af_listx(const char *p,char *buf,size_t n) {
+    return CALL(LISTX,.path=p,.buffer=buf,.size=n);
+}
+static int af_setx(const char *p,const char *name,const char *buf,size_t n,int flags) {
+    return CALL(SETX,.path=p,.second=name,.buffer=(void *)buf,.size=n,.mode=flags);
+}
+static int af_removex(const char *p,const char *name) {
+    return CALL(REMOVEX,.path=p,.second=name);
+}
 static void *af_init(struct fuse_conn_info *connection,struct fuse_config *config) {
     (void)connection;
     config->use_ino=1;
@@ -131,6 +143,7 @@ static void *af_init(struct fuse_conn_info *connection,struct fuse_config *confi
 }
 static const struct fuse_operations ops={
     .init=af_init,
+    .getxattr=af_getx,.listxattr=af_listx,.setxattr=af_setx,.removexattr=af_removex,
     .getattr=af_attr,.statfs=af_space,.readdir=af_list,.open=af_open,
     .create=make_node,.mkdir=af_mkdir,.read=af_read,.write=af_write,
     .truncate=af_truncate,.unlink=af_unlink,.rmdir=af_rmdir,.link=af_link,

@@ -507,3 +507,204 @@ fn namespace_error_paths_and_atomic_replace() {
     assert_eq!(v.sync(), Err(Error::Io));
     assert_eq!(v.transaction(1, |_| Ok(())), Err(Error::ReadOnly));
 }
+
+#[test]
+fn named_streams_follow_inode_and_recover_with_base() {
+    let mut v = format(256, Policy::Zle);
+    let id = v
+        .transaction(1, |t| {
+            let id = t.create(b"/setup.exe", false, 0o644, 1, 1)?;
+            t.link(id, b"/other")?;
+            t.write(id, 0, b"MZ")?;
+            Ok(id)
+        })
+        .unwrap();
+    let base = v.into_device();
+    let add = |v: &mut Volume<Ram>| {
+        v.transaction(2, |t| {
+            let stream = t.create_stream(id, b"Zone.Identifier")?;
+            t.write(stream, 0, b"[ZoneTransfer]\r\nZoneId=3")?;
+            let large = t.create_stream(id, b"metadata")?;
+            t.write(large, 16383, &[42; 17000])?;
+            t.rename(b"/setup.exe", b"/renamed", false)
+        })
+    };
+    let mut trial = mount(base.clone()).unwrap();
+    add(&mut trial).unwrap();
+    let disk = trial.into_device();
+    for cut in 1..=disk.events - base.events {
+        for fault in 0..4 {
+            let mut d = base.clone();
+            d.fail = d.events + cut;
+            d.fault = fault;
+            let mut v = mount(d).unwrap();
+            assert!(add(&mut v).is_err());
+            let v = mount(v.into_device().power_cut()).unwrap();
+            let new = v.lookup(b"/renamed").is_ok();
+            assert_eq!(v.streams(id).unwrap().count(), if new { 2 } else { 0 });
+            assert_eq!(v.lookup(b"/setup.exe").is_ok(), !new);
+        }
+    }
+    let mut v = mount(disk).unwrap();
+    assert_eq!(v.list(ROOT).unwrap().count(), 2);
+    assert_eq!(v.lookup(b"/other").unwrap(), id);
+    assert_eq!(v.lookup(b"/renamed").unwrap(), id);
+    assert_eq!(
+        v.transaction(3, |t| t.create_stream(id, b"metadata")),
+        Err(Error::Exists)
+    );
+    assert_eq!(
+        v.transaction(3, |t| t.create_stream(id, b"bad:name")),
+        Err(Error::Invalid)
+    );
+    let meta = v.stream(id, b"metadata").unwrap();
+    assert_eq!(
+        v.transaction(3, |t| t.create_stream(meta, b"nested")),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        v.transaction(3, |t| t.link(meta, b"/leak")),
+        Err(Error::Invalid)
+    );
+    v.transaction(4, |t| {
+        t.truncate(id, 0)?;
+        t.write(id, 0, b"new")?;
+        t.remove(b"/renamed", false)
+    })
+    .unwrap();
+    assert_eq!(contents(&mut v, b"/other"), b"new");
+    let mut data = [0; 300];
+    let sid = v.stream(id, b"Zone.Identifier").unwrap();
+    let n = v.read(sid, 0, &mut data).unwrap();
+    assert_eq!(&data[..n], b"[ZoneTransfer]\r\nZoneId=3");
+    assert_eq!(v.read(meta, 16383, &mut data).unwrap(), 300);
+    assert_eq!(data, [42; 300]);
+    v.transaction(5, |t| t.remove_stream(id, b"metadata"))
+        .unwrap();
+    assert_eq!(v.attr(meta), Err(Error::NotFound));
+    v.transaction(6, |t| t.remove(b"/other", false)).unwrap();
+    let v = mount(v.into_device()).unwrap();
+    assert_eq!(v.inode_count(), 1);
+    assert_eq!(v.attr(sid), Err(Error::NotFound));
+}
+fn nt_table() -> [u16; 65536] {
+    std::array::from_fn(|i| {
+        if i <= 127 {
+            (i as u8).to_ascii_uppercase() as u16
+        } else {
+            i as u16
+        }
+    })
+}
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+#[test]
+fn nt_streams_have_independent_handles_and_one_owner() {
+    use agefs::windows::{Disposition::*, Fault::*, Session};
+    let mut v = format(128, Policy::Zle);
+    let id = v
+        .transaction(1, |t| {
+            t.create(b"/Dir", true, 0o700, 0, 0)?;
+            let id = t.create(b"/Dir/Data", false, 0o600, 0, 0)?;
+            t.link(id, b"/Alias")?;
+            Ok(id)
+        })
+        .unwrap();
+    let table = nt_table();
+    let mut w = Session::new(v, &table);
+    let base = wide(r"\dir\data::$DATA");
+    let stream = wide(r"\ALIAS:Zone.Identifier:$data");
+    let short = wide(r"\DIR\DATA:zone.identifier");
+    let b = w.open(&base, 3, 7, Existing, 2).unwrap();
+    let s = w.open(&stream, 3, 0, New, 2).unwrap();
+    assert_eq!(w.file_id(s), Ok(id));
+    w.write(b, 0, b"BASE", 3).unwrap();
+    w.write(s, 0, b"zone", 4).unwrap();
+    assert_eq!(w.volume().attr(id).unwrap().mtime, 4);
+    assert_eq!(w.open(&short, 2, 7, Overwrite, 5), Err(SharingViolation));
+    assert_eq!(
+        w.open(&base, 0x10000, 7, Existing, 5),
+        Err(SharingViolation)
+    );
+    assert_eq!(w.open(&short, 1, 7, New, 5), Err(Fs(Error::Exists)));
+    let m = w.open(&short, 0x80, 0, Existing, 5).unwrap();
+    let mut buf = [0; 4];
+    assert_eq!(w.read(m, 0, &mut buf), Err(AccessDenied));
+    assert_eq!(w.write(m, 0, b"x", 5), Err(AccessDenied));
+    assert_eq!(w.delete_on_close(m), Err(AccessDenied));
+    w.close(m, 5).unwrap();
+    w.close(s, 6).unwrap();
+    let a = w.open(&short, 4, 7, OpenOrCreate, 6).unwrap();
+    w.write(a, 0, b"!", 7).unwrap();
+    w.close(a, 7).unwrap();
+    let s = w.open(&short, 0x10001, 7, Existing, 7).unwrap();
+    let other = w.open(&stream, 1, 7, Existing, 7).unwrap();
+    assert_eq!(w.read(s, 0, &mut buf), Ok(4));
+    assert_eq!(&buf, b"zone");
+    assert_eq!(w.read(s, 4, &mut buf), Ok(1));
+    assert_eq!(buf[0], b'!');
+    w.delete_on_close(s).unwrap();
+    w.close(s, 8).unwrap();
+    assert_eq!(w.open(&short, 1, 7, Existing, 8), Err(DeletePending));
+    w.close(other, 9).unwrap();
+    assert_eq!(w.open(&stream, 1, 7, Existing, 9), Err(Fs(Error::NotFound)));
+    assert_eq!(w.read(b, 0, &mut buf), Ok(4));
+    assert_eq!(&buf, b"BASE");
+    w.close(b, 9).unwrap();
+    assert_eq!(w.close(b, 10), Err(BadHandle));
+    let s = w.open(&stream, 1, 7, OpenOrCreate, 10).unwrap();
+    let d = w.open(&base, 0x10000, 7, Existing, 10).unwrap();
+    assert_eq!(w.open(&short, 1, 3, Existing, 10), Err(SharingViolation));
+    w.delete_on_close(d).unwrap();
+    w.close(d, 11).unwrap();
+    assert_eq!(w.open(&short, 1, 7, Existing, 11), Err(DeletePending));
+    w.close(s, 12).unwrap();
+    assert_eq!(w.volume().lookup(b"/Dir/Data"), Err(Error::NotFound));
+    assert_eq!(w.volume().attr(id).unwrap().links, 1);
+    assert!(w.volume().stream(id, b"Zone.Identifier").is_ok());
+}
+#[test]
+fn nt_paths_do_not_alias_invalid_or_ambiguous_names() {
+    use agefs::windows::{Disposition::*, Fault::*, Session};
+    let mut v = format(128, Policy::Off);
+    v.transaction(0, |t| {
+        for p in [b"/Name", b"/name"] {
+            t.create(p, false, 0o600, 0, 0)?;
+        }
+        t.create(b"/dir", true, 0o700, 0, 0)?;
+        Ok(())
+    })
+    .unwrap();
+    let table = nt_table();
+    let mut w = Session::new(v, &table);
+    for p in [
+        r"relative",
+        r"\name",
+        r"\",
+        r"\dir\",
+        r"\a:",
+        r"\a:s:$INDEX_ALLOCATION",
+        r"\a:s:$DATA:more",
+        r"\a::",
+        r"\a:s\b",
+        r"\..",
+        r"\a\b",
+        r"\a/b",
+        r"\dir",
+        r"\:s",
+    ] {
+        assert!(w.open(&wide(p), 1, 7, Existing, 0).is_err(), "{p}");
+    }
+    assert!(w.open(&[92, 0xd800], 1, 7, Existing, 0).is_err());
+    let p = wide(r"\dir:$DATA:$DATA");
+    assert_eq!(w.open(&p, 2, 7, Overwrite, 0), Err(Fs(Error::NotFound)));
+    let h = w.open(&p, 3, 7, New, 0).unwrap();
+    w.write(h, 0, b"abc", 1).unwrap();
+    w.close(h, 2).unwrap();
+    assert_eq!(w.open(&p, 4, 7, Overwrite, 2), Err(AccessDenied));
+    let h = w.open(&p, 3, 7, Overwrite, 3).unwrap();
+    assert_eq!(w.read(h, 0, &mut [0; 1]), Ok(0));
+    w.close(h, 4).unwrap();
+}

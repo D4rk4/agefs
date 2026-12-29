@@ -1,5 +1,6 @@
 //! Private Linux ABI shared with fuse.c. Calls are serialized by libfuse -s.
 //! All pointers, lengths and NUL-terminated strings are borrowed for one call.
+mod streams;
 use super::{now, Image};
 use agefs::{io::Limits, volume::Attr, Error, Result};
 use std::{
@@ -91,7 +92,7 @@ fn start(path: &Path, ro: bool, profile: i32) -> Result<Session> {
     }
     Ok(Session { fs, ro })
 }
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 unsafe extern "C" fn age_open(
     path: *const c_char,
     ro: i32,
@@ -106,7 +107,7 @@ unsafe extern "C" fn age_open(
         Err(e) => errno(e),
     }
 }
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 unsafe extern "C" fn age_close(handle: *mut Session) {
     drop(Box::from_raw(handle))
 }
@@ -139,8 +140,7 @@ fn namespace(v: &mut Image, r: &mut Request, op: i32) -> Result<()> {
         }
         7 | 8 => t.remove(r.path(), op == 8),
         9 => t.rename(r.path(), r.target(), r.mode != 0),
-        10 => t.link(t.lookup(r.path())?, r.target()),
-        _ => Err(Error::Unsupported),
+        _ => t.link(t.lookup(r.path())?, r.target()),
     })
 }
 fn change(v: &mut Image, r: &Request, op: i32) -> Result<()> {
@@ -180,12 +180,15 @@ fn dispatch(s: &mut Session, r: &mut Request, op: i32) -> Result<i32> {
     }
     Ok(0)
 }
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 unsafe extern "C" fn age_call(s: *mut Session, op: i32, r: *mut Request) -> i32 {
+    if (15..=18).contains(&op) {
+        return streams::call(&mut *s, &*r, op).unwrap_or_else(|e| e);
+    }
     dispatch(&mut *s, &mut *r, op).unwrap_or_else(errno)
 }
 type Emit = unsafe extern "C" fn(*mut c_void, *const c_char, u64) -> i32;
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 unsafe extern "C" fn age_list(
     s: *const Session,
     path: *const c_char,

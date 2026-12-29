@@ -74,6 +74,42 @@ fn callbacks_persist_and_enforce_access() {
             (2, 0o100640, 100, 200, 88)
         );
         assert_eq!(call(90, &mut r), -95);
+        let mut x = Request {
+            second: c"user.agefs.stream.x".as_ptr(),
+            size: 3,
+            mode: 0,
+            ..r
+        };
+        assert_eq!(call(15, &mut x), -61);
+        assert_eq!(call(18, &mut x), -61);
+        x.mode = 2;
+        assert_eq!(call(17, &mut x), -61);
+        x.mode = 1;
+        assert_eq!(call(17, &mut x), 0);
+        assert_eq!(call(17, &mut x), -17);
+        x.size = 0;
+        assert_eq!(call(15, &mut x), 3);
+        assert_eq!(call(16, &mut x), 20);
+        x.size = 1;
+        assert_eq!(call(15, &mut x), -34);
+        assert_eq!(call(16, &mut x), -34);
+        x.size = 64;
+        assert_eq!(call(16, &mut x), 20);
+        assert_eq!(&data[..20], b"user.agefs.stream.x\0");
+        assert_eq!(call(15, &mut x), 3);
+        assert_eq!(&data[..3], &[9; 3]);
+        x.size = 0;
+        x.mode = 2;
+        assert_eq!(call(17, &mut x), 0);
+        assert_eq!(call(15, &mut x), 0);
+        assert_eq!(call(18, &mut x), 0);
+        x.mode = 3;
+        assert_eq!(call(17, &mut x), -22);
+        x.mode = 0;
+        x.size = 65537;
+        assert_eq!(call(17, &mut x), -7);
+        x.second = c"user.other".as_ptr();
+        assert_eq!(call(17, &mut x), -95);
         let mut names: Vec<(Vec<u8>, u64)> = vec![];
         let p = (&mut names as *mut Vec<_>).cast();
         assert_eq!(age_list(session, c"/dir".as_ptr(), 0, p, collect), 0);

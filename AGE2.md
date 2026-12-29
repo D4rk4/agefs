@@ -69,7 +69,18 @@ two u32 counts. Directory entries (target u64, name length u8, raw name)
 and file records (logical record u64, physical block u64, stored length u32,
 codec u8, digest of exactly the stored bytes) follow each inode. The root is
 inode 1. Names exclude slash, NUL, dot and dot-dot. FUSE uses case-sensitive
-Unix byte names. Windows namespace rules remain separate work.
+Unix byte names. See [Windows behavior and gaps](NTFS2000.md).
+
+An AGE2 root with named data sets incompatible bit 2 at offset 72. Its catalog
+ends with a nonzero u64 stream count and one entry per stream, each holding
+the owner ID and storage ID as u64, byte length as u8 and name bytes. Stream
+names additionally exclude colon and backslash. Each storage ID refers to a
+regular inode with exactly one stream reference and no directory link. Owners
+can be files or directories and cannot be stream storage. Orphaned references,
+cycles and duplicates fail validation. Without the bit the original AGE2
+catalog is unchanged. The table is private to each snapshot. An older AGE2
+reader refuses either authenticated root carrying this bit. No external
+journal, shared extents or persistent global feature state are involved.
 
 The allocation bitmap is derived from validated metadata. Claim every
 reachable block once per generation and reject duplicate owners or invalid
@@ -98,7 +109,7 @@ serialized callbacks, synchronous positional I/O and two barriers per modifying
 request. The queue interface supports parallel drivers, but this adapter merges
 and submits runs synchronously. No production IOPS or latency guarantees.
 No raw devices, native host-managed SMR layout, symlinks, ACLs, independent
-atime, xattrs or Windows-compatible root mount yet.
+atime, general-purpose xattrs or Windows-compatible root mount yet.
 
 The fault model cuts writes and flushes, loses, tears or reorders pending
 commands, checks whole old/new namespaces, and remounts repeatedly. A seeded

@@ -42,6 +42,9 @@ fn header(s: &Snapshot, head: Pointer, len: usize) -> [u8; BLOCK] {
     put(&mut h, 40, len as u64);
     put(&mut h, 48, s.used.cursor);
     put(&mut h, 56, s.geo.compatible);
+    if !s.state.streams.is_empty() {
+        put(&mut h, 72, streams::NAMED_DATA);
+    }
     set_pointer(&mut h, 128, head);
     seal(&mut h);
     h
@@ -71,7 +74,7 @@ fn load(dev: &mut impl Device, blocks: u64, slot: u8, verify: bool) -> Result<Sn
     if &h[..4] != MAGIC
         || h[6] != 1
         || h[7] != 0
-        || u64_at(&h, 72) != 0
+        || u64_at(&h, 72) & !streams::NAMED_DATA != 0
         || u64_at(&h, 120) != 0
         || h[168..CHECK].iter().any(|&v| v != 0)
     {
@@ -126,7 +129,7 @@ fn load(dev: &mut impl Device, blocks: u64, slot: u8, verify: bool) -> Result<Sn
         checked_page(dev, p, &mut used, &mut buf)?;
         bytes.extend_from_slice(&buf);
     }
-    let state = State::deserialize(&bytes[..len as usize])?;
+    let state = State::deserialize(&bytes[..len as usize], u64_at(&h, 72) != 0)?;
     state.validate(geo, &mut used)?;
     if verify {
         let mut unit = vec![0; geo.unit()];
@@ -241,6 +244,7 @@ impl<D: Device> Volume<D> {
         }
         let root = Node::new(ROOT, DIRECTORY | 0o755, owner.0, owner.1, now);
         let state = State {
+            streams: BTreeMap::new(),
             next: 2,
             nodes: BTreeMap::from([(ROOT, Arc::new(root))]),
         };

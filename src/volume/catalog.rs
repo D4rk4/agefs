@@ -48,11 +48,23 @@ impl State {
                 return Err(Error::TooLarge);
             }
         }
+        if !self.streams.is_empty() {
+            put!((self.streams.len() as u64));
+            for ((owner, name), id) in &self.streams {
+                put!(owner, id);
+                bytes.push(name.len() as u8);
+                bytes.extend_from_slice(name);
+            }
+            if bytes.len() > MAX_CATALOG {
+                return Err(Error::TooLarge);
+            }
+        }
         Ok(bytes)
     }
-    pub(super) fn deserialize(data: &[u8]) -> Result<Self> {
+    pub(super) fn deserialize(data: &[u8], named: bool) -> Result<Self> {
         let mut reader = Reader(data);
         let mut state = Self {
+            streams: BTreeMap::new(),
             next: reader.u64()?,
             nodes: BTreeMap::new(),
         };
@@ -69,6 +81,7 @@ impl State {
                 allocated: 0,
             };
             let mut node = Node {
+                owner: None,
                 attr,
                 names: BTreeMap::new(),
                 records: BTreeMap::new(),
@@ -108,6 +121,25 @@ impl State {
                 return Err(Error::Corrupt);
             }
         }
+        if named {
+            let count = reader.u64()?;
+            if count == 0 {
+                return Err(Error::Corrupt);
+            }
+            for _ in 0..count {
+                let owner = reader.u64()?;
+                let id = reader.u64()?;
+                let len = reader.take(1)?[0];
+                state.edit(id).map_err(|_| Error::Corrupt)?.owner = Some(owner);
+                if state
+                    .streams
+                    .insert((owner, reader.take(len as usize)?.to_vec()), id)
+                    .is_some()
+                {
+                    return Err(Error::Corrupt);
+                }
+            }
+        }
         if !reader.0.is_empty() {
             return Err(Error::Corrupt);
         }
@@ -142,6 +174,7 @@ impl State {
                 return Err(Error::Corrupt);
             }
         }
+        self.verify_streams(&mut links)?;
         for (&id, n) in &self.nodes {
             let a = n.attr;
             if id == 0 || id >= self.next || a.size > MAX_FILE {

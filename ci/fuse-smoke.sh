@@ -40,6 +40,12 @@ with f.open('wb') as h:
     h.flush()
     os.fsync(h.fileno())
 assert f.read_bytes()==bytes(range(251))*1300+bytes(524288-251*1300)+b'AGE2'
+zone='user.agefs.stream.Zone.Identifier'
+os.setxattr(f,zone,b'[ZoneTransfer]\r\nZoneId=3',os.XATTR_CREATE)
+os.setxattr(f,'user.agefs.stream.blank',b'')
+assert set(os.listxattr(f))=={zone,'user.agefs.stream.blank'}
+assert os.getxattr(f,'user.agefs.stream.blank')==b''
+os.removexattr(f,'user.agefs.stream.blank')
 os.link(f,root/'link')
 f.rename(p/'b')
 assert (p/'b').stat().st_nlink==2
@@ -47,6 +53,7 @@ assert (p/'b').stat().st_ino==(root/'link').stat().st_ino
 os.truncate(p/'b',8193)
 os.chmod(p/'b',0o640)
 os.utime(p/'b',ns=(10**9,20**9))
+assert os.getxattr(root/'link',zone)==b'[ZoneTransfer]\r\nZoneId=3'
 assert (root/'link').stat().st_mtime_ns==20**9
 assert (root/'link').read_bytes()==(bytes(range(251))*1300)[:8193]
 assert set(os.listdir(root))=={'nested','link'}
@@ -58,6 +65,14 @@ PY
 unmount_image
 fsck.agefs -n "$d/data"
 mount_image --ro --smr
+python3 - "$d/mnt/nested/b" <<'PY2'
+import os,sys,errno
+zone='user.agefs.stream.Zone.Identifier'
+assert os.getxattr(sys.argv[1],zone)==b'[ZoneTransfer]\r\nZoneId=3'
+try: os.removexattr(sys.argv[1],zone)
+except OSError as e: assert e.errno==errno.EROFS
+else: raise AssertionError('read-only stream mutation')
+PY2
 test "$(wc -c < "$d/mnt/nested/b")" = 8193
 if touch "$d/mnt/forbidden" 2>/dev/null; then exit 1; fi
 unmount_image

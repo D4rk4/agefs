@@ -16,6 +16,7 @@ fn state() -> State {
         },
     );
     State {
+        streams: BTreeMap::new(),
         next: 3,
         nodes: BTreeMap::from([(1, Arc::new(root)), (2, Arc::new(f))]),
     }
@@ -81,33 +82,39 @@ fn graph_and_extent_invariants() {
 #[test]
 fn malformed_catalog_is_rejected_without_panics() {
     let src = state().serialize().unwrap();
-    assert_eq!(State::deserialize(&src).unwrap().serialize().unwrap(), src);
+    assert_eq!(
+        State::deserialize(&src, false)
+            .unwrap()
+            .serialize()
+            .unwrap(),
+        src
+    );
     for n in 0..src.len() {
-        assert!(State::deserialize(&src[..n]).is_err());
+        assert!(State::deserialize(&src[..n], false).is_err());
     }
     let mut trailing = src.clone();
     trailing.push(0);
-    assert!(State::deserialize(&trailing).is_err());
+    assert!(State::deserialize(&trailing, false).is_err());
     let mut dup = src.clone();
     dup[84..92].copy_from_slice(&1u64.to_le_bytes());
-    assert!(State::deserialize(&dup).is_err());
+    assert!(State::deserialize(&dup, false).is_err());
     let mut name = src.clone();
     name[81] = b'/';
-    assert!(State::deserialize(&name).is_err());
+    assert!(State::deserialize(&name, false).is_err());
     let mut codec = src.clone();
     codec[160] = 99;
     assert!(matches!(
-        State::deserialize(&codec),
+        State::deserialize(&codec, false),
         Err(Error::Unsupported)
     ));
     let mut ext = src.clone();
     ext[136] = 2;
     ext.extend_from_slice(&src[140..]);
-    assert!(State::deserialize(&ext).is_err());
+    assert!(State::deserialize(&ext, false).is_err());
     let mut names = src.clone();
     names[64] = 2;
     names.splice(84..84, src[72..84].iter().copied());
-    assert!(State::deserialize(&names).is_err());
+    assert!(State::deserialize(&names, false).is_err());
 }
 #[test]
 fn bitmap_bounds_fragmentation_wraparound() {
@@ -131,4 +138,40 @@ fn bitmap_bounds_fragmentation_wraparound() {
     assert_eq!(m.take(1), Ok(30));
     assert_eq!(m.take(1), Ok(2));
     assert_eq!(m.free(), 13);
+}
+#[test]
+fn stream_graph_and_catalog_corruption() {
+    let mut s = state();
+    s.nodes.insert(3, Arc::new(Node::new(3, REGULAR, 0, 0, 0)));
+    s.next = 4;
+    s.streams.insert((2, b"ad".to_vec()), 3);
+    s.edit(3).unwrap().owner = Some(2);
+    check(&s).unwrap();
+    let data = s.serialize().unwrap();
+    assert!(State::deserialize(&data, false).is_err());
+    let start = data.len() - 27;
+    for i in start..data.len() {
+        assert!(State::deserialize(&data[..i], true).is_err());
+    }
+    let mut bad = data.clone();
+    bad[start] = 0;
+    assert!(State::deserialize(&bad, true).is_err());
+    bad[start] = 2;
+    bad.extend_from_slice(&data[start + 8..]);
+    assert!(State::deserialize(&bad, true).is_err());
+    for (owner, name, id) in [
+        (2, b"::", 3),
+        (99, b"ab", 3),
+        (2, b"ab", 1),
+        (1, b"ab", 2),
+        (3, b"ab", 3),
+        (2, b"ab", 99),
+    ] {
+        let mut bad = s.clone();
+        bad.streams.clear();
+        bad.streams.insert((owner, name.to_vec()), id);
+        assert!(check(&bad).is_err());
+    }
+    s.streams.insert((1, b"copy".to_vec()), 3);
+    assert!(check(&s).is_err());
 }

@@ -55,3 +55,8 @@ pub fn compare(
         a.iter().map(fold).cmp(b.iter().map(fold))
     }
 }
+
+#[cfg(feature = "volume")]
+mod session;
+#[cfg(feature = "volume")]
+pub use session::{Disposition, Fault, Session};

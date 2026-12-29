@@ -2,6 +2,7 @@
 mod allocator;
 mod catalog;
 mod disk;
+mod streams;
 mod txn;
 use crate::{
     checkpoint::{payload_hash, Device},
@@ -44,6 +45,7 @@ impl Attr {
 }
 #[derive(Clone)]
 struct Node {
+    owner: Option<u64>,
     attr: Attr,
     names: BTreeMap<Vec<u8>, u64>,
     records: BTreeMap<u64, Record>,
@@ -51,6 +53,7 @@ struct Node {
 impl Node {
     fn new(id: u64, mode: u32, uid: u32, gid: u32, now: i64) -> Self {
         Self {
+            owner: None,
             attr: Attr {
                 id,
                 mode,
@@ -85,6 +88,7 @@ impl Record {
 }
 #[derive(Clone)]
 struct State {
+    streams: BTreeMap<(u64, Vec<u8>), u64>,
     next: u64,
     nodes: BTreeMap<u64, Arc<Node>>,
 }
