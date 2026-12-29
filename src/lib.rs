@@ -1,0 +1,212 @@
+#![no_std]
+//! Experimental record engine. No allocator, OS or global mutable state.
+pub mod checkpoint;
+pub mod windows;
+#[cfg(feature = "host-zstd")]
+mod zstd;
+
+pub const BLOCK: usize = 4096;
+pub const MAX: usize = 65536;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Codec {
+    Raw,
+    Hole,
+    Zle,
+    Zstd,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Policy {
+    Off,
+    Zle,
+    Zstd,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    Invalid,
+    Unsupported,
+    Scratch,
+    Io,
+    Exhausted,
+}
+pub type Result<T> = core::result::Result<T, Error>;
+
+const fn table() -> [u32; 256] {
+    let mut t = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut v = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            v = (v >> 1) ^ ((v & 1).wrapping_neg() & 0x82f63b78);
+            k += 1;
+        }
+        t[i] = v;
+        i += 1;
+    }
+    t
+}
+static CRC: [u32; 256] = table();
+pub fn crc32c(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    #[cfg(target_arch = "x86_64")]
+    let data = {
+        use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        static MODE: AtomicU8 = AtomicU8::new(0);
+        let mut mode = MODE.load(Relaxed);
+        if mode == 0 {
+            mode = if core::arch::x86_64::__cpuid(1).ecx & (1 << 20) != 0 {
+                2
+            } else {
+                1
+            };
+            MODE.store(mode, Relaxed);
+        }
+        if mode == 2 {
+            let (words, tail) = data.as_chunks::<8>();
+            let mut sum = c as u64;
+            for word in words {
+                // SAFETY: CPUID SSE4.2 checked above. CRC32 uses only GPRs.
+                unsafe {
+                    core::arch::asm!("crc32 {sum}, {word}",sum=inout(reg) sum,
+                    word=in(reg) u64::from_le_bytes(*word),options(pure,nomem,nostack,preserves_flags));
+                }
+            }
+            c = sum as u32;
+            tail
+        } else {
+            data
+        }
+    };
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "crc",
+        target_endian = "little"
+    ))]
+    let data = {
+        let (words, tail) = data.as_chunks::<8>();
+        for word in words {
+            // SAFETY: compile-time target feature.
+            c = unsafe { core::arch::aarch64::__crc32cd(c, u64::from_le_bytes(*word)) };
+        }
+        tail
+    };
+    for &b in data {
+        c = (c >> 8) ^ CRC[((c as u8) ^ b) as usize];
+    }
+    !c
+}
+pub fn physical(n: usize) -> usize {
+    n.div_ceil(BLOCK) * BLOCK
+}
+
+/// Input is a complete aligned logical record. Raw data is borrowed directly.
+/// Scratch needs at most input.len() - BLOCK bytes.
+pub fn encode<'a>(
+    input: &'a [u8],
+    policy: Policy,
+    scratch: &'a mut [u8],
+) -> Result<(Codec, &'a [u8])> {
+    let n = input.len();
+    if n == 0 || n > MAX || !n.is_multiple_of(BLOCK) {
+        return Err(Error::Invalid);
+    }
+    if policy == Policy::Off {
+        return Ok((Codec::Raw, input));
+    }
+    if input.iter().all(|&b| b == 0) {
+        return Ok((Codec::Hole, &[]));
+    }
+    if n == BLOCK {
+        return Ok((Codec::Raw, input));
+    }
+    let dst = scratch.get_mut(..n - BLOCK).ok_or(Error::Scratch)?;
+    let (codec, len) = match policy {
+        Policy::Off => unreachable!(),
+        Policy::Zle => (Codec::Zle, pack(input, dst)),
+        #[cfg(feature = "host-zstd")]
+        Policy::Zstd => (Codec::Zstd, zstd::pack(input, dst)),
+        #[cfg(not(feature = "host-zstd"))]
+        Policy::Zstd => return Err(Error::Unsupported),
+    };
+    Ok(match len {
+        Some(k) => (codec, &dst[..k]),
+        None => (Codec::Raw, input),
+    })
+}
+
+// High bit marks a zero run. Low seven bits store length minus one.
+// Literal runs may contain isolated zeros to avoid token proliferation.
+fn pack(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+    let (mut i, mut j) = (0, 0);
+    while i < src.len() {
+        let start = i;
+        let end = (i + 128).min(src.len());
+        let zeros = src[i] == 0;
+        if zeros {
+            while i < end && src[i] == 0 {
+                i += 1
+            }
+        } else {
+            while i < end && !(src[i] == 0 && src.get(i + 1) == Some(&0)) {
+                i += 1
+            }
+        }
+        let len = i - start;
+        *dst.get_mut(j)? = (len - 1) as u8 | if zeros { 128 } else { 0 };
+        j += 1;
+        if !zeros {
+            dst.get_mut(j..j + len)?.copy_from_slice(&src[start..i]);
+            j += len;
+        }
+    }
+    Some(j)
+}
+
+pub fn decode(codec: Codec, mut src: &[u8], out: &mut [u8]) -> Result<()> {
+    if out.is_empty() || out.len() > MAX || !out.len().is_multiple_of(BLOCK) {
+        return Err(Error::Invalid);
+    }
+    match codec {
+        Codec::Raw if src.len() == out.len() => out.copy_from_slice(src),
+        Codec::Hole if src.is_empty() => out.fill(0),
+        Codec::Zle if src.len() <= out.len() - BLOCK => {
+            let mut tail = out;
+            while let Some((&token, rest)) = src.split_first() {
+                let n = (token as usize & 127) + 1;
+                let (head, next) = tail.split_at_mut_checked(n).ok_or(Error::Invalid)?;
+                tail = next;
+                if token & 128 != 0 {
+                    head.fill(0);
+                    src = rest
+                } else {
+                    let (lit, next) = rest.split_at_checked(n).ok_or(Error::Invalid)?;
+                    head.copy_from_slice(lit);
+                    src = next
+                }
+            }
+            if !tail.is_empty() {
+                return Err(Error::Invalid);
+            }
+        }
+        Codec::Zstd if !src.is_empty() && src.len() <= out.len() - BLOCK => {
+            #[cfg(feature = "host-zstd")]
+            return zstd::unpack(src, out);
+            #[cfg(not(feature = "host-zstd"))]
+            return Err(Error::Unsupported);
+        }
+        _ => return Err(Error::Invalid),
+    }
+    Ok(())
+}
+
+/// Proposed Wyse 3040 defaults. Compression is explicitly selected by the caller.
+pub mod wyse {
+    use super::{Policy, BLOCK};
+    pub const RANDOM: usize = BLOCK;
+    pub const SEQUENTIAL: usize = 4 * BLOCK;
+    pub const SCRATCH: usize = SEQUENTIAL - BLOCK;
+    pub const DEFAULT: Policy = Policy::Off;
+    pub const CACHE_LIMIT: usize = 8 * 1024 * 1024;
+    pub const DIRTY_LIMIT: usize = 2 * 1024 * 1024;
+}
