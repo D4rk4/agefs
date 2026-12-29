@@ -35,19 +35,3 @@ jobs:
         with:
           name: agefs-coverage
           path: coverage/
-  retire-package:
-    if: github.event_name == 'push' && github.repository == 'D4rk4/agefs' && github.event.before == 'd8ac6235d015835d9ab6ccb42786977a786334b4' && github.run_attempt == 1
-    runs-on: ubuntu-24.04
-    timeout-minutes: 2
-    permissions:
-      actions: write
-    steps:
-      - name: Retire the single superseded Debian archive requested by the owner
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          target='repos/D4rk4/agefs/actions/artifacts/18166601309'
-          gh api "$target" | jq -e '(.id == 18166601309) and (.workflow_run.id == 52572274455) and (.name == "agefs-debian13-amd64")' >/dev/null
-          gh api --method DELETE "$target"
-          gh api repos/D4rk4/agefs/actions/runs/52572274455/artifacts | jq -e 'all(.artifacts[]; .id != 18166601309)'
