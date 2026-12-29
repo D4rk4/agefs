@@ -49,17 +49,19 @@ dpkg -i "$deb"
 (cd dist && sha256sum "$(basename "$deb")" > SHA256SUMS)
 mkfs.agefs "$root/check" 8 zle
 fsck.agefs -n "$root/check"
-if [ "${REQUIRE_FUSE:-0}" = 1 ]; then
+if [ "${EXPORT_FUSE:-0}" = 1 ]; then
+    d="$PWD/target/fuse-runtime"
+    mkdir -p "$d"
+    cp /usr/bin/agefs-fuse /usr/sbin/*.agefs "$d/"
+    # All symlinks resolve inside the packaging container.
+    ldd /usr/bin/agefs-fuse /usr/sbin/*.agefs | awk '/=> \// {print $3}' | sort -u |
+        while read -r lib; do cp -L "$lib" "$d/"; done
+    cp -L /lib64/ld-linux-x86-64.so.2 "$d/"
+    cc -std=c11 -O0 -g --coverage $(pkg-config --cflags fuse3) -c host/fuse.c -o coverage/fuse.o
+    cc --coverage coverage/fuse.o host/target/release/libagefs_host.a $(pkg-config --libs fuse3) -lzstd -ldl -lpthread -lm -o "$d/agefs-fuse.coverage"
+elif [ "${REQUIRE_FUSE:-0}" = 1 ]; then
     test -c /dev/fuse
     sh ci/fuse-smoke.sh
-    # Keep instrumentation out of the shipped binaries.
-    cc -std=c11 -O0 -g --coverage $(pkg-config --cflags fuse3) -c host/fuse.c -o coverage/fuse.o
-    cc --coverage coverage/fuse.o host/target/release/libagefs_host.a $(pkg-config --libs fuse3) -lzstd -ldl -lpthread -lm -o "$root/agefs-fuse"
-    PATH="$root:$PATH" sh ci/fuse-smoke.sh
-    gcov -b -c -o coverage host/fuse.c > coverage/gcov.txt
-    cat coverage/gcov.txt
-    mv fuse.c.gcov coverage/
-    rm -f coverage/fuse.o
 else
     echo "No live mount requested on this runner. Set REQUIRE_FUSE=1 with /dev/fuse."
 fi
