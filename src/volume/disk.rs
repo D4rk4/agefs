@@ -62,7 +62,7 @@ fn checked_page(
 fn load(dev: &mut impl Device, blocks: u64, slot: u8, verify: bool) -> Result<Snapshot> {
     let mut h = [0; BLOCK];
     dev.read(slot.into(), &mut h)?;
-    if &h[..4] == b"AGE1" || &h[..4] == b"AGE0" {
+    if (&h[..4] == b"AGE1" || &h[..4] == b"AGE0") && h[CHECK..].iter().all(|&b| b == 0) {
         return Err(Error::Unsupported);
     }
     if hash(&h[..CHECK]) != h[CHECK..] {

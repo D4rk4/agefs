@@ -337,3 +337,173 @@ fn chaos_against_memory_model() {
     assert!(cuts > 100);
     println!("chaos: 512 transactions, {cuts} injected I/O failures");
 }
+
+fn reseal(d: &mut Ram, slot: usize) {
+    let h = &mut d.stable[slot * BLOCK..(slot + 1) * BLOCK];
+    let sum = agefs::integrity::hash(&h[..4064]);
+    h[4064..].copy_from_slice(&sum);
+}
+fn u64at(d: &Ram, pos: usize) -> usize {
+    u64::from_le_bytes(d.stable[pos..pos + 8].try_into().unwrap()) as usize
+}
+fn block_digest(d: &mut Ram, block: usize, location: usize) {
+    let digest = agefs::integrity::hash(&d.stable[block * BLOCK..(block + 1) * BLOCK]);
+    d.stable[location..location + 32].copy_from_slice(&digest)
+}
+#[test]
+fn headers_and_modes() {
+    let mut v = format(48, Policy::Off);
+    assert_eq!(v.inode_count(), 1);
+    assert_eq!(v.uuid(), [8; 16]);
+    v.repair().unwrap();
+    let base = v.into_device();
+    let open = |n, limits| Volume::open(base.clone(), n, limits, false);
+    assert!(matches!(open(0, Limits::SMR), Err(Error::Invalid)));
+    assert!(matches!(open(47, Limits::SMR), Err(Error::Invalid)));
+    for limits in [
+        Limits {
+            depth: 0,
+            ..Limits::SMR
+        },
+        Limits {
+            segments: 0,
+            ..Limits::WYSE
+        },
+        Limits {
+            blocks: 0,
+            ..Limits::HIGH_IOPS
+        },
+    ] {
+        assert!(matches!(open(48, limits), Err(Error::Invalid)));
+    }
+    assert!(matches!(
+        Volume::format(
+            base.clone(),
+            48,
+            [9; 16],
+            Policy::Off,
+            Limits::WYSE,
+            (0, 0),
+            0
+        ),
+        Err(Error::Exists)
+    ));
+    for byte in [5, 6, 7, 72, 120, 168] {
+        let mut d = base.clone();
+        d.stable[BLOCK + byte] = 9;
+        reseal(&mut d, 1);
+        assert!(matches!(mount(d), Err(Error::Unsupported)), "byte {byte}");
+    }
+    for byte in [8, 24] {
+        let mut d = base.clone();
+        d.stable[BLOCK + byte] = 99;
+        reseal(&mut d, 1);
+        assert!(matches!(mount(d), Err(Error::Corrupt)));
+    }
+    for slot in 0..2 {
+        for byte in [4, 8, 40, 48] {
+            let mut d = base.clone();
+            d.stable[slot * BLOCK + byte] = if byte == 4 { 3 } else { 0 };
+            reseal(&mut d, slot);
+            assert!(!mount(d).unwrap().healthy());
+        }
+    }
+    let mut d = base.clone();
+    d.stable[BLOCK + 64] = 128;
+    reseal(&mut d, 1);
+    let mut v = mount(d).unwrap();
+    assert_eq!(v.repair(), Err(Error::ReadOnly));
+    assert_eq!(v.transaction(8, |_| Ok(())), Err(Error::ReadOnly));
+    let mut d = base;
+    d.stable[BLOCK + 3] ^= 2;
+    assert!(
+        !mount(d).unwrap().healthy(),
+        "torn magic must not disable the valid root"
+    );
+}
+
+#[test]
+fn wrong_catalog_pointers() {
+    let base = format(64, Policy::Off).into_device();
+    let pos = u64at(&base, 128);
+    for value in [0, 1, 100, pos, 4] {
+        let mut disk = base.clone();
+        let start = pos * BLOCK + 40;
+        disk.stable[start..start + 8].copy_from_slice(&(value as u64).to_le_bytes());
+        for slot in 0..2 {
+            block_digest(&mut disk, pos, slot * BLOCK + 136);
+            reseal(&mut disk, slot);
+        }
+        assert!(matches!(mount(disk), Err(Error::Corrupt)));
+    }
+    let mut disk = base;
+    disk.stable[pos * BLOCK] = 1;
+    for slot in 0..2 {
+        block_digest(&mut disk, pos, slot * BLOCK + 136);
+        reseal(&mut disk, slot);
+    }
+    assert!(matches!(mount(disk), Err(Error::Corrupt)));
+}
+
+#[test]
+fn namespace_error_paths_and_atomic_replace() {
+    let mut v = format(80, Policy::Off);
+    let file = v
+        .transaction(0, |t| {
+            let id = t.create(b"/a", false, 0o777, 5, 6)?;
+            t.create(b"/b", false, 0o644, 42, 99)?;
+            t.write(id, 0, b"")?;
+            t.write(id, 0, b"keep")?;
+            Ok(id)
+        })
+        .unwrap();
+    assert_eq!(v.read(ROOT, 0, &mut [0]), Err(Error::IsDirectory));
+    assert_eq!(v.lookup(b"/.."), Err(Error::Invalid));
+    assert_eq!(v.lookup(b"/a/b"), Err(Error::NotDirectory));
+    assert_eq!(
+        v.transaction(1, |t| t.create(b"/a", false, 0, 0, 0)),
+        Err(Error::Exists)
+    );
+    assert_eq!(
+        v.transaction(1, |t| t.create(b"/.", false, 0, 0, 0)),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        v.transaction(1, |t| t.link(ROOT, b"/c")),
+        Err(Error::IsDirectory)
+    );
+    assert_eq!(
+        v.transaction(1, |t| t.remove(b"/a", true)),
+        Err(Error::NotDirectory)
+    );
+    assert_eq!(
+        v.transaction(1, |t| t.write(ROOT, 0, b"")),
+        Err(Error::IsDirectory)
+    );
+    assert_eq!(
+        v.transaction(1, |t| t.truncate(ROOT, 0)),
+        Err(Error::IsDirectory)
+    );
+    assert_eq!(
+        v.transaction(1, |t| t.truncate(file, u64::MAX)),
+        Err(Error::TooLarge)
+    );
+    assert_eq!(
+        v.transaction(1, |t| t.write(file, u64::MAX, b"x")),
+        Err(Error::TooLarge)
+    );
+    assert_eq!(
+        v.transaction(1, |t| t.rename(b"/a", b"/b", true)),
+        Err(Error::Exists)
+    );
+    v.transaction(2, |t| t.rename(b"/a", b"/a", false)).unwrap();
+    v.transaction(3, |t| t.rename(b"/a", b"/b", false)).unwrap();
+    assert_eq!(contents(&mut v, b"/b"), b"keep");
+    assert_eq!(v.inode_count(), 2);
+    let mut d = v.into_device();
+    d.fail = d.events + 1;
+    let mut v = mount(d).unwrap();
+    assert_eq!(v.sync(), Err(Error::Io));
+    assert_eq!(v.sync(), Err(Error::Io));
+    assert_eq!(v.transaction(1, |_| Ok(())), Err(Error::ReadOnly));
+}

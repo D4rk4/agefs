@@ -24,6 +24,12 @@ cc -std=c11 -O2 -Wall -Wextra -Werror $(pkg-config --cflags fuse3) host/fuse.c \
 strip --strip-unneeded "$pkg/usr/bin/agefs-fuse" "$pkg/usr/sbin/"*.agefs
 cp README.md AGE2.md vendor/blake3/LICENSE_CC0 "$pkg/usr/share/doc/agefs/"
 version="0.1.0~exp+${GITHUB_SHA:-${CI_COMMIT_SHORT_SHA:-local}}"
+# Resolve the exact SONAME package names in the build distribution.
+mkdir "$root/debian"
+printf 'Source: agefs\n\nPackage: agefs\nArchitecture: amd64\n' > "$root/debian/control"
+deps=$(cd "$root" && dpkg-shlibdeps -O pkg/usr/bin/agefs-fuse pkg/usr/sbin/*.agefs)
+case "$deps" in shlibs:Depends=*) deps=${deps#shlibs:Depends=} ;; *) exit 1 ;; esac
+test -n "$deps"
 cat > "$pkg/DEBIAN/control" <<CONTROL
 Package: agefs
 Version: $version
@@ -31,7 +37,7 @@ Section: admin
 Priority: optional
 Architecture: amd64
 Maintainer: AgeFS contributors <1151390+D4rk4@users.noreply.github.com>
-Depends: libc6 (>= 2.41), libgcc-s1, libzstd1, libfuse3-3, fuse3
+Depends: $deps, fuse3
 Description: Experimental AgeFS image tools and foreground FUSE3 mount
  CoW filesystem for disposable AGE2 disk images. Development build.
 CONTROL
