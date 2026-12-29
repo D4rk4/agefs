@@ -1,8 +1,12 @@
 #![no_std]
 //! Experimental record engine. No allocator, OS or global mutable state.
+#[cfg(feature = "volume")]
+extern crate alloc;
 pub mod checkpoint;
 pub mod integrity;
 pub mod io;
+#[cfg(feature = "volume")]
+pub mod volume;
 pub mod windows;
 #[cfg(feature = "host-zstd")]
 mod zstd;
@@ -31,6 +35,14 @@ pub enum Error {
     Scratch,
     Io,
     Exhausted,
+    NotFound,
+    Exists,
+    NotDirectory,
+    IsDirectory,
+    NotEmpty,
+    TooLarge,
+    Corrupt,
+    Busy,
 }
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -59,21 +71,21 @@ pub fn crc32c(data: &[u8]) -> u32 {
         static MODE: AtomicU8 = AtomicU8::new(0);
         let mut mode = MODE.load(Relaxed);
         if mode == 0 {
-            mode = if core::arch::x86_64::__cpuid(1).ecx & (1 << 20) != 0 {
-                2
-            } else {
-                1
-            };
+            // SAFETY: CPUID leaf 1 is supported on x86-64. Rust 1.85 marks this unsafe.
+            #[allow(unused_unsafe)]
+            let leaf = unsafe { core::arch::x86_64::__cpuid(1) };
+            mode = if leaf.ecx & (1 << 20) != 0 { 2 } else { 1 };
             MODE.store(mode, Relaxed);
         }
         if mode == 2 {
-            let (words, tail) = data.as_chunks::<8>();
+            let words = data.chunks_exact(8);
+            let tail = words.remainder();
             let mut sum = c as u64;
             for word in words {
                 // SAFETY: CPUID SSE4.2 checked above. CRC32 uses only GPRs.
                 unsafe {
                     core::arch::asm!("crc32 {sum}, {word}",sum=inout(reg) sum,
-                    word=in(reg) u64::from_le_bytes(*word),options(pure,nomem,nostack,preserves_flags));
+                    word=in(reg) u64::from_le_bytes(word.try_into().unwrap()),options(pure,nomem,nostack,preserves_flags));
                 }
             }
             c = sum as u32;
@@ -88,10 +100,13 @@ pub fn crc32c(data: &[u8]) -> u32 {
         target_endian = "little"
     ))]
     let data = {
-        let (words, tail) = data.as_chunks::<8>();
+        let words = data.chunks_exact(8);
+        let tail = words.remainder();
         for word in words {
             // SAFETY: compile-time target feature.
-            c = unsafe { core::arch::aarch64::__crc32cd(c, u64::from_le_bytes(*word)) };
+            c = unsafe {
+                core::arch::aarch64::__crc32cd(c, u64::from_le_bytes(word.try_into().unwrap()))
+            };
         }
         tail
     };
@@ -112,7 +127,7 @@ pub fn encode<'a>(
     scratch: &'a mut [u8],
 ) -> Result<(Codec, &'a [u8])> {
     let n = input.len();
-    if n == 0 || n > MAX || !n.is_multiple_of(BLOCK) {
+    if n == 0 || n > MAX || n % BLOCK != 0 {
         return Err(Error::Invalid);
     }
     if policy == Policy::Off {
@@ -168,7 +183,7 @@ fn pack(src: &[u8], dst: &mut [u8]) -> Option<usize> {
 }
 
 pub fn decode(codec: Codec, mut src: &[u8], out: &mut [u8]) -> Result<()> {
-    if out.is_empty() || out.len() > MAX || !out.len().is_multiple_of(BLOCK) {
+    if out.is_empty() || out.len() > MAX || out.len() % BLOCK != 0 {
         return Err(Error::Invalid);
     }
     match codec {

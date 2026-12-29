@@ -1,1 +1,7 @@
 /target
+
+/host/target
+/.metrics
+/coverage
+/dist
+*.profraw

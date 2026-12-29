@@ -138,7 +138,7 @@ impl Zone {
         if capacity == 0
             || granularity == 0
             || !(start..=end).contains(&pointer)
-            || !(pointer - start).is_multiple_of(granularity.into())
+            || (pointer - start) % u64::from(granularity) != 0
         {
             return Err(Error::Invalid);
         }
@@ -185,7 +185,7 @@ impl Zone {
         let mut command = run[0];
         // Preserve the longest aligned prefix. A trailing fragment and its
         // barrier stay pending for the next command. Never invent padding.
-        while !command.blocks.is_multiple_of(self.granularity) {
+        while command.blocks % self.granularity != 0 {
             command.segments -= 1;
             command.blocks -= input[command.segments].blocks;
             batch.consumed -= 1;

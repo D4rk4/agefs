@@ -1,0 +1,252 @@
+use super::*;
+
+pub struct Transaction<'a, D> {
+    dev: &'a mut D,
+    state: State,
+    dirty: BTreeMap<(u64, u64), Vec<u8>>,
+    now: i64,
+    unit: usize,
+}
+
+impl<D: Device> Volume<D> {
+    /// A successful call has completed BOTH durability barriers. Drop this
+    /// handle and remount after a failure during publication.
+    pub fn transaction<T>(
+        &mut self,
+        now: i64,
+        edit: impl FnOnce(&mut Transaction<'_, D>) -> Result<T>,
+    ) -> Result<T> {
+        if self.read_only() {
+            return Err(Error::ReadOnly);
+        }
+        let mut tx = Transaction {
+            dev: &mut self.dev,
+            state: self.current.state.clone(),
+            dirty: BTreeMap::new(),
+            now,
+            unit: self.current.geo.unit(),
+        };
+        let result = edit(&mut tx)?;
+        let Transaction { state, dirty, .. } = tx;
+        self.publish(state, dirty)?;
+        Ok(result)
+    }
+}
+impl<D: Device> Transaction<'_, D> {
+    pub fn lookup(&self, path: &[u8]) -> Result<u64> {
+        self.state.lookup(path)
+    }
+    fn parent<'b>(&self, path: &'b [u8]) -> Result<(u64, &'b [u8])> {
+        let i = path
+            .iter()
+            .rposition(|&b| b == b'/')
+            .ok_or(Error::Invalid)?;
+        let name = &path[i + 1..];
+        if !valid_name(name) {
+            return Err(Error::Invalid);
+        }
+        let id = self.lookup(&path[..i.max(1)])?;
+        self.state.directory(id)?;
+        Ok((id, name))
+    }
+    fn attach(&mut self, dir: u64, name: &[u8], id: u64) -> Result<()> {
+        let isdir = self.state.node(id)?.attr.directory();
+        let d = self.state.edit(dir)?;
+        d.names.insert(name.to_vec(), id);
+        d.attr.mtime = self.now;
+        d.attr.ctime = self.now;
+        d.attr.links += u32::from(isdir);
+        Ok(())
+    }
+    fn detach(&mut self, dir: u64, name: &[u8], isdir: bool) -> Result<()> {
+        let d = self.state.edit(dir)?;
+        d.names.remove(name).ok_or(Error::NotFound)?;
+        d.attr.links -= u32::from(isdir);
+        d.attr.ctime = self.now;
+        d.attr.mtime = self.now;
+        Ok(())
+    }
+    pub fn create(
+        &mut self,
+        path: &[u8],
+        directory: bool,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<u64> {
+        let (p, name) = self.parent(path)?;
+        if self.state.directory(p)?.contains_key(name) {
+            return Err(Error::Exists);
+        }
+        let id = self.state.next;
+        self.state.next = id.checked_add(1).ok_or(Error::Exhausted)?;
+        let kind = if directory { DIRECTORY } else { REGULAR };
+        self.state.nodes.insert(
+            id,
+            Arc::new(Node::new(id, kind | (mode & 0o7777), uid, gid, self.now)),
+        );
+        self.attach(p, name, id)?;
+        Ok(id)
+    }
+    pub fn link(&mut self, id: u64, path: &[u8]) -> Result<()> {
+        let (p, name) = self.parent(path)?;
+        if self.state.directory(p)?.contains_key(name) {
+            return Err(Error::Exists);
+        }
+        let n = self.state.edit(id)?;
+        if n.attr.directory() {
+            return Err(Error::IsDirectory);
+        }
+        n.attr.links = n.attr.links.checked_add(1).ok_or(Error::Exhausted)?;
+        n.attr.ctime = self.now;
+        self.attach(p, name, id)
+    }
+    pub fn remove(&mut self, path: &[u8], directory: bool) -> Result<()> {
+        let (p, name) = self.parent(path)?;
+        let id = *self.state.directory(p)?.get(name).ok_or(Error::NotFound)?;
+        let n = self.state.node(id)?;
+        if n.attr.directory() != directory {
+            return Err(if directory {
+                Error::NotDirectory
+            } else {
+                Error::IsDirectory
+            });
+        }
+        if !n.names.is_empty() {
+            return Err(Error::NotEmpty);
+        }
+        if directory || n.attr.links == 1 {
+            self.state.nodes.remove(&id);
+            self.dirty.retain(|(owner, _), _| *owner != id);
+        } else {
+            let n = self.state.edit(id)?;
+            n.attr.links -= 1;
+            n.attr.ctime = self.now;
+        }
+        self.detach(p, name, directory)
+    }
+    pub fn rename(&mut self, src: &[u8], dst: &[u8], no_replace: bool) -> Result<()> {
+        let (p, a) = self.parent(src)?;
+        let (q, b) = self.parent(dst)?;
+        let id = *self.state.directory(p)?.get(a).ok_or(Error::NotFound)?;
+        let dir = self.state.node(id)?.attr.directory();
+        if dir {
+            let mut queue = vec![id];
+            while let Some(d) = queue.pop() {
+                if d == q {
+                    return Err(Error::Invalid);
+                }
+                let node = self.state.node(d)?;
+                queue.extend(node.names.values().copied());
+            }
+        }
+        if let Some(&target) = self.state.directory(q)?.get(b) {
+            if no_replace {
+                return Err(Error::Exists);
+            }
+            if target == id {
+                return Ok(());
+            }
+            self.remove(dst, dir)?;
+        }
+        self.detach(p, a, dir)?;
+        self.state.edit(id)?.attr.ctime = self.now;
+        self.attach(q, b, id)
+    }
+    pub fn setattr(
+        &mut self,
+        id: u64,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        mtime: Option<i64>,
+    ) -> Result<()> {
+        let a = &mut self.state.edit(id)?.attr;
+        if let Some(m) = mode {
+            a.mode = (a.mode & 0o170000) | (m & 0o7777);
+        }
+        if let Some(u) = uid {
+            a.uid = u;
+        }
+        if let Some(g) = gid {
+            a.gid = g;
+        }
+        if uid.is_some() || gid.is_some() {
+            a.mode &= !0o6000;
+        }
+        if let Some(t) = mtime {
+            a.mtime = t;
+        }
+        a.ctime = self.now;
+        Ok(())
+    }
+    fn buffer(&mut self, id: u64, index: u64, whole: bool) -> Result<&mut [u8]> {
+        let key = (id, index);
+        if let alloc::collections::btree_map::Entry::Vacant(slot) = self.dirty.entry(key) {
+            let mut buf = vec![0; self.unit];
+            if !whole {
+                if let Some(&r) = self.state.node(id)?.records.get(&index) {
+                    load_record(self.dev, r, &mut buf)?;
+                }
+            }
+            slot.insert(buf);
+        }
+        Ok(self.dirty.get_mut(&key).unwrap())
+    }
+    fn resize(&mut self, id: u64, size: u64) -> Result<()> {
+        let a = &mut self.state.edit(id)?.attr;
+        a.size = size;
+        a.ctime = self.now;
+        a.mtime = self.now;
+        a.mode &= !0o6000;
+        Ok(())
+    }
+    pub fn write(&mut self, id: u64, offset: u64, src: &[u8]) -> Result<()> {
+        let a = self.state.node(id)?.attr;
+        if a.directory() {
+            return Err(Error::IsDirectory);
+        }
+        let end = offset
+            .checked_add(src.len() as u64)
+            .filter(|&x| x <= MAX_FILE)
+            .ok_or(Error::TooLarge)?;
+        if src.is_empty() {
+            return Ok(());
+        }
+        let mut pos = 0;
+        let unit = self.unit;
+        while pos < src.len() {
+            let at = offset + pos as u64;
+            let skip = (at % unit as u64) as usize;
+            let take = (unit - skip).min(src.len() - pos);
+            self.buffer(id, at / unit as u64, take == unit)?[skip..skip + take]
+                .copy_from_slice(&src[pos..pos + take]);
+            pos += take;
+        }
+        self.resize(id, end.max(a.size))
+    }
+    pub fn truncate(&mut self, id: u64, size: u64) -> Result<()> {
+        if size > MAX_FILE {
+            return Err(Error::TooLarge);
+        }
+        let n = self.state.node(id)?;
+        if n.attr.directory() {
+            return Err(Error::IsDirectory);
+        }
+        if size < n.attr.size {
+            let unit = self.unit as u64;
+            let stop = size.div_ceil(unit);
+            let last = size / unit;
+            if size % unit != 0
+                && (n.records.contains_key(&last) || self.dirty.contains_key(&(id, last)))
+            {
+                self.buffer(id, last, false)?[(size % unit) as usize..].fill(0);
+            }
+            self.dirty.retain(|&(owner, i), _| owner != id || i < stop);
+            let n = self.state.edit(id)?;
+            n.records.split_off(&stop);
+            n.attr.allocated = n.records.values().map(|r| r.blocks()).sum();
+        }
+        self.resize(id, size)
+    }
+}

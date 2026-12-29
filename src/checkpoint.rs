@@ -13,6 +13,22 @@ pub trait Device {
     fn write(&mut self, block: u64, data: &[u8]) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
 
+    /// Complete one planned batch before returning. A multi-queue adapter
+    /// can submit independent commands concurrently and join all completions.
+    fn submit(&mut self, runs: &[crate::io::Run], mut data: &[u8]) -> Result<()> {
+        for run in runs {
+            let (part, tail) = data
+                .split_at_checked(run.blocks as usize * BLOCK)
+                .ok_or(Error::Invalid)?;
+            self.write(run.block, part)?;
+            data = tail;
+        }
+        if !data.is_empty() {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
     /// Optional synchronous engine for complete stored records >= 4 KiB.
     /// Return Ok(None) if unavailable or busy. Errors stop the transaction.
     /// A driver must validate the engine against portable BLAKE3 before use.
@@ -22,7 +38,7 @@ pub trait Device {
     }
 }
 
-fn payload_hash(dev: &mut impl Device, stored: &[u8]) -> Result<Digest> {
+pub(crate) fn payload_hash(dev: &mut impl Device, stored: &[u8]) -> Result<Digest> {
     if stored.len() >= BLOCK {
         if let Some(digest) = dev.offload_blake3(stored)? {
             return Ok(digest);
@@ -193,7 +209,7 @@ pub fn mount(
         };
         let n = u32::from_le_bytes(h[16..20].try_into().unwrap()) as usize;
         let k = u32::from_le_bytes(h[20..24].try_into().unwrap()) as usize;
-        if n == 0 || n > MAX || !n.is_multiple_of(BLOCK) {
+        if n == 0 || n > MAX || n % BLOCK != 0 {
             continue;
         }
         match codec {
