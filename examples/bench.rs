@@ -4,7 +4,7 @@ fn main() {
     let mut buf = [0; MAX];
     let mut scratch = [0; MAX];
     let mut state = 1u32;
-    println!("bytes pattern policy codec allocated encode+crc_MiB/s");
+    println!("bytes pattern policy codec allocated encode+blake3_MiB/s");
     for n in [BLOCK, 16384, MAX] {
         for pattern in ["pages", "text", "noise"] {
             for (i, b) in buf[..n].iter_mut().enumerate() {
@@ -27,7 +27,7 @@ fn main() {
                     let start = Instant::now();
                     for _ in 0..count {
                         let (_, d) = encode(black_box(&buf[..n]), p, &mut scratch).unwrap();
-                        black_box(crc32c(black_box(d)));
+                        black_box(integrity::hash(black_box(d)));
                     }
                     *t = start.elapsed().as_secs_f64();
                 }

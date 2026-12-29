@@ -1,28 +1,42 @@
 # AgeFS
 
-Experimental Rust CoW storage engine for AgeNTOS. Target workloads include Win16,
-Win32 and NT server applications. **No mountable filesystem yet.** Never use this
-experiment on a real volume. No stable disk ABI or license has been selected.
+Experimental Rust CoW storage engine for AgeNTOS, from the x86-64 Dell Wyse
+3040 to Windows-compatible server workloads. **No mountable filesystem yet.**
+Use disposable images only. No stable disk ABI or project license has been
+selected. Third-party BLAKE3 code retains its own [license](vendor/blake3/LICENSE_CC0).
 
-[Design and milestones](DESIGN.md) · [Crash tests](tests/lab.rs) · [Benchmark](examples/bench.rs)
+[Design](DESIGN.md) · [AGE1 format](FORMAT.md) · [I/O planning](IO.md) · [Tests](tests)
 
-The default library is no_std, has no dependencies and uses caller-owned buffers.
-The host-zstd feature links system libzstd and may allocate inside the codec.
-It is for host experiments only. A volume requiring Zstd needs a decoder at boot.
+Two small experiments share a no_std library. The single-record checkpoint
+engine tests BLAKE3 integrity, compression and recovery. The independent
+write planner tests bounded batches, fresh physical placement and sequential
+zone rules. It is not wired to an NVMe or SMR driver. The fixed checkpoint
+layout refuses writes on sequential-write-required regions. AGE0 images are
+incompatible.
+
+The default build uses a vendored portable Rust implementation of BLAKE3.
+No registry downloads, allocator or SIMD are required. The optional host
+features link system libzstd and libblake3 1.x. Zstd may allocate internally.
 
 ## Reproduce
 
-Use current stable Rust, the x86_64-unknown-uefi target and optionally libzstd.
-On Homebrew set RUSTFLAGS="-L $(brew --prefix zstd)/lib" for host builds only.
+Use current stable Rust and the x86_64-unknown-uefi target.
 
-    cargo test --offline
-    cargo build --offline --release --target x86_64-unknown-uefi
-    cargo test --offline --features host-zstd
-    cargo run --offline --release --example bench --features host-zstd
-    cargo clippy --offline --all-targets --all-features -- -D warnings
+    cargo test --locked --offline
+    cargo build --locked --offline --release --target x86_64-unknown-uefi
+    cargo clippy --locked --offline --all-targets --all-features -- -D warnings
+    cargo run --locked --offline --release --example integrity
 
-The benchmark reports median throughput over five passes of 8 MiB each,
-reusing one hot record. Includes encoding and CRC32C of stored bytes. Excludes
-storage, metadata, flushes and decoding. Allocated size rounds payload to 4 KiB.
-The lab reserves fixed banks regardless of payload size. It cannot measure free
-space recovered on a real filesystem.
+With both native libraries in the host linker path, run the commands below.
+On Apple Silicon Homebrew use RUSTFLAGS="-L /opt/homebrew/lib" for host builds.
+
+    cargo test --locked --offline --all-features
+    cargo run --locked --offline --release --example integrity --features host-blake3
+    cargo run --locked --offline --release --example bench --all-features
+
+The integrity benchmark compares portable BLAKE3, the selected backend and
+legacy CRC32C over five passes of 4 MiB each. The codec benchmark includes
+encoding and BLAKE3 over stored bytes, five passes of 8 MiB each. Both report
+median throughput over a hot in-memory input. Neither measures device IOPS,
+metadata, flush latency or cold reads. The fixed banks reserve the same space
+regardless of compression.

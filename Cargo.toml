@@ -7,3 +7,7 @@ publish = false
 [features]
 default = []
 host-zstd = []
+host-blake3 = []
+
+[dependencies]
+blake3-reference = { package = "reference_impl", path = "vendor/blake3" }

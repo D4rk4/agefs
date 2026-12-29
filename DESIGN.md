@@ -2,26 +2,17 @@
 
 Minimum x86-64 machine: Dell Wyse 3040, Atom x5-Z8350, 2 GiB and eMMC.
 Optimize for latency, bounded RAM and physical bytes written. All numbers below
-are starting budgets. The current lab implements only AGE0, record codecs,
-CRC32C, UTF-16 ordering and a reduced open-sharing predicate.
+are starting budgets. The current lab implements [AGE1](FORMAT.md), record
+codecs, BLAKE3 integrity, UTF-16 ordering, a reduced open-sharing predicate and
+a separate [I/O planner](IO.md). RAID is permanently outside AgeFS. Persistent
+deduplication, ARC and a separate journal are deferred beyond v1.
 
-## Implemented AGE0 experiment
+## Implemented record experiment
 
-A disposable 34 x 4096 byte region. Little endian. Blocks 0 and 1 are headers.
-Slot i owns 16 blocks beginning at 2 + 16*i. The first 32 header bytes are
-magic AGE0 at 0, codec u8 at 4 (raw 0, hole 1, ZLE 2, Zstd 3), slot u8 at 5,
-zero padding at 6, generation u64 at 8, logical and stored lengths u32 at
-16 and 20, CRC32C of stored bytes at 24 and CRC32C of bytes [0,28) at 28.
-Ignore remaining bytes. Generation zero is invalid. No wraparound.
-CRC detects accidental corruption and cannot repair it.
-
-Write inactive payload, flush to stable media, write inactive header, flush,
-then acknowledge. One exclusive owner. Discard all handles on I/O error.
-No concurrent reads across commits. Mount validates newest first. Corrupt
-payload may recover the prior generation. Missing codec must stop mount.
-Unacknowledged writes can survive. No promise of two complete generations while
-reusing the older bank. Tests model partial writes and failed barriers on RAM.
-Real adapters must pad short writes to sectors and honor durable flush ordering.
+AGE1 has two fixed banks and a pair of checksummed headers. Recovery and
+feature negotiation are specified in [the format contract](FORMAT.md).
+The default path verifies stored data before decoding and uses no journal.
+The legacy AGE0 images require the old reader.
 
 ZLE is an independent byte RLE. Each control byte encodes 1..128 bytes as
 (low 7 bits)+1. High bit means zeros, otherwise literals follow. No OpenZFS
@@ -38,10 +29,10 @@ and allocated zero data must remain distinguishable in future extent metadata.
   Reject unknown required features. Keep boot files readable by the boot decoder.
 * XFS idea: allocation groups of 128 MiB, each with a 4 KiB bitmap and in-memory
   free count and next-fit hint. Prefer contiguous runs. A 16 GiB device needs
-  512 KiB for one bitmap set. Update touched groups only. Start with one writer.
+  512 KiB for one bitmap set. Update touched groups only. Start with one publisher.
 * ZFS ideas: a parent stores physical address, stored size, logical size, codec
-  and checksum of each child. Verify before parsing. No pool, RAID, dedup,
-  persistent snapshots or global reference counts in v1.
+  and BLAKE3 digest of each child. Verify before parsing. No pool, persistent
+  snapshots or global reference counts in v1.
 * NTFS ideas: stable (index, incarnation) IDs, multiple directory entries per
   object, short resident attributes, named streams and indexed directories.
   Start with four inline extents, spill to one shared implementation of a
@@ -54,18 +45,17 @@ and allocated zero data must remain distinguishable in future extent metadata.
   reader. Retire extents in generation batches. Reclaim only after the older
   root is replaced durably and readers drain. Never issue early discard.
   Refuse RW on ambiguous allocator state. Offline checker walks both roots.
-* One writer batches independent updates for at most 5 ms under normal load.
-  Explicit flush bypasses the timer and waits for both barriers. On failure
-  freeze writes and require remount. A failed media flush cannot be acknowledged.
-  No separate metadata log until measured sync latency justifies it.
+* Serialize root publication. Prepare disjoint writes, encoding and hashing on
+  independent queues. Explicit sync bypasses batching and waits for durable
+  completion. See [the device profiles](IO.md) for ordering and SMR limits.
 
 ## Wyse policy and performance gates
 
 Start with 8 MiB total cache including at most 2 MiB dirty. Reuse buffers from
 a bounded pool outside the kernel stack. One 16 KiB record needs 12 KiB encode
 scratch plus a 4 KiB header, excluding input and codec internals. No mandatory
-SIMD or AVX. CPUID gates integer CRC32 on x86-64 with a portable fallback.
-No global SSE flags for UEFI. The cache and batcher are design targets.
+SIMD or AVX. UEFI uses portable BLAKE3. Account for the hasher stack and
+measure the complete call chain before integration. Cache limits are targets.
 
 | Workload | Record | Default |
 |---|---:|---|
@@ -111,9 +101,10 @@ Defer USN journal, VSS provider, EFS, TxF and persistent snapshots.
 
 ## Delivery order
 
-1. AGE0 lab (current). Validate codecs, two barriers and recovery.
+1. AGE1 lab (current). Validate digests, feature gates, barriers, I/O planning
+   and recovery.
 2. Multi-object image, bitmap allocator, deferred free, mkfs and read-only
-   verifier. Simulate lost/reordered writes, torn sectors, ENOSPC, CRC damage
+   verifier. Simulate lost/reordered writes, torn sectors, ENOSPC, digest damage
    and repeated recovery. Require acknowledged state and no double allocations.
 3. Rust VFS adapter, directories, aliases, streams, hard links and atomic replace.
    Test legacy installers, DOS collisions, Unicode, sparse files and stale IDs.

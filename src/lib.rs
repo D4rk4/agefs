@@ -1,6 +1,8 @@
 #![no_std]
 //! Experimental record engine. No allocator, OS or global mutable state.
 pub mod checkpoint;
+pub mod integrity;
+pub mod io;
 pub mod windows;
 #[cfg(feature = "host-zstd")]
 mod zstd;
@@ -25,6 +27,7 @@ pub enum Policy {
 pub enum Error {
     Invalid,
     Unsupported,
+    ReadOnly,
     Scratch,
     Io,
     Exhausted,
@@ -47,6 +50,7 @@ const fn table() -> [u32; 256] {
     t
 }
 static CRC: [u32; 256] = table();
+/// Legacy AGE0 checksum for comparison only. AGE1 never uses this for integrity.
 pub fn crc32c(data: &[u8]) -> u32 {
     let mut c = !0u32;
     #[cfg(target_arch = "x86_64")]

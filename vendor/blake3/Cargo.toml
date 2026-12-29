@@ -1,0 +1,9 @@
+[package]
+name = "reference_impl"
+version = "0.0.0"
+edition = "2021"
+license = "CC0-1.0"
+publish = false
+
+[lib]
+path = "reference_impl.rs"
