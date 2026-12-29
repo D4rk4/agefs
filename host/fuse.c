@@ -118,7 +118,13 @@ static int af_times(const char *p,const struct timespec ts[2],struct fuse_file_i
         __builtin_add_overflow(n,t.tv_nsec,&n)) return -EOVERFLOW;
     return CALL(UTIMENS,.path=p,.id=handle(fi),.mtime=n);
 }
+static void *af_init(struct fuse_conn_info *connection,struct fuse_config *config) {
+    (void)connection;
+    config->use_ino=1;
+    return session;
+}
 static const struct fuse_operations ops={
+    .init=af_init,
     .getattr=af_attr,.statfs=af_space,.readdir=af_list,.open=af_open,
     .create=make_node,.mkdir=af_mkdir,.read=af_read,.write=af_write,
     .truncate=af_truncate,.unlink=af_unlink,.rmdir=af_rmdir,.link=af_link,
@@ -137,8 +143,8 @@ int main(int argc,char **argv) {
     int rc=age_open(argv[1],ro,profile,&session);
     if (rc) {fprintf(stderr,"agefs-fuse: %s\n",strerror(-rc));return 1;}
     char *args[]={argv[0],"-f","-s","-o",ro ?
-        "ro,default_permissions,nodev,nosuid,use_ino" :
-        "default_permissions,nodev,nosuid,use_ino",argv[2],NULL};
+        "ro,default_permissions,nodev,nosuid" :
+        "default_permissions,nodev,nosuid",argv[2],NULL};
     rc=fuse_main(6,args,&ops,NULL);
     age_close(session);
     return rc;

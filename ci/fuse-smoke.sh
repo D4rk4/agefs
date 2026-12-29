@@ -43,6 +43,7 @@ assert f.read_bytes()==bytes(range(251))*1300+bytes(524288-251*1300)+b'AGE2'
 os.link(f,root/'link')
 f.rename(p/'b')
 assert (p/'b').stat().st_nlink==2
+assert (p/'b').stat().st_ino==(root/'link').stat().st_ino
 os.truncate(p/'b',8193)
 os.chmod(p/'b',0o640)
 os.utime(p/'b',ns=(10**9,20**9))

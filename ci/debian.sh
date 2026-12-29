@@ -52,6 +52,14 @@ fsck.agefs -n "$root/check"
 if [ "${REQUIRE_FUSE:-0}" = 1 ]; then
     test -c /dev/fuse
     sh ci/fuse-smoke.sh
+    # Keep instrumentation out of the shipped binaries.
+    cc -std=c11 -O0 -g --coverage $(pkg-config --cflags fuse3) -c host/fuse.c -o coverage/fuse.o
+    cc --coverage coverage/fuse.o host/target/release/libagefs_host.a $(pkg-config --libs fuse3) -lzstd -ldl -lpthread -lm -o "$root/agefs-fuse"
+    PATH="$root:$PATH" sh ci/fuse-smoke.sh
+    gcov -b -c -o coverage host/fuse.c > coverage/gcov.txt
+    cat coverage/gcov.txt
+    mv fuse.c.gcov coverage/
+    rm -f coverage/fuse.o
 else
     echo "No live mount requested on this runner. Set REQUIRE_FUSE=1 with /dev/fuse."
 fi
