@@ -57,8 +57,8 @@ if [ "${EXPORT_FUSE:-0}" = 1 ]; then
     ldd /usr/bin/agefs-fuse /usr/sbin/*.agefs | awk '/=> \// {print $3}' | sort -u |
         while read -r lib; do cp -L "$lib" "$d/"; done
     cp -L /lib64/ld-linux-x86-64.so.2 "$d/"
-    cc -std=c11 -O0 -g --coverage $(pkg-config --cflags fuse3) -c host/fuse.c -o coverage/fuse.o
-    cc --coverage coverage/fuse.o host/target/release/libagefs_host.a $(pkg-config --libs fuse3) -lzstd -ldl -lpthread -lm -o "$d/agefs-fuse.coverage"
+    cc -std=c11 -O0 -g --coverage $(pkg-config --cflags fuse3) -c tests/fuse_callbacks.c -o coverage/fuse_callbacks.o
+    cc --coverage coverage/fuse_callbacks.o host/target/release/libagefs_host.a $(pkg-config --libs fuse3) -lzstd -ldl -lpthread -lm -o "$d/agefs-fuse.coverage"
 elif [ "${REQUIRE_FUSE:-0}" = 1 ]; then
     test -c /dev/fuse
     sh ci/fuse-smoke.sh

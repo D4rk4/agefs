@@ -21,6 +21,8 @@ fn cli_images_and_repair() {
     assert_ne!(run(fsck, &[]), 0);
     assert_ne!(run(fsck, &["-f", "missing"]), 0);
     assert_ne!(run(fsck, &["missing"]), 0);
+    assert_eq!(run(mkfs, &["default"]), 0);
+    assert_eq!(run(mkfs, &["absent/path"]), 1);
     for policy in ["off", "zle", "zstd"] {
         assert_eq!(run(mkfs, &[policy, "1", policy]), 0);
         assert_ne!(run(mkfs, &[policy, "1"]), 0);

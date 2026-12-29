@@ -39,13 +39,7 @@ fn list(v: &Image, owner: u64, r: &Request) -> Reply {
         Ok(())
     })
 }
-fn set(v: &mut Image, r: &Request, owner: u64, name: &[u8], id: Option<u64>) -> Reply {
-    match (r.mode, id) {
-        (1, Some(_)) => return Err(errno(Error::Exists)),
-        (2, None) => return Err(NO_DATA),
-        (0..=2, _) => (),
-        _ => return Err(errno(Error::Invalid)),
-    }
+fn input(r: &Request) -> std::result::Result<&[u8], i32> {
     if r.size > MAX {
         return Err(TOO_BIG);
     }
@@ -55,6 +49,20 @@ fn set(v: &mut Image, r: &Request, owner: u64, name: &[u8], id: Option<u64>) -> 
         // SAFETY: setxattr lends the input for the duration of this call.
         unsafe { slice::from_raw_parts(r.buffer, r.size as usize) }
     };
+    Ok(input)
+}
+fn check_flags(flags: u32, id: Option<u64>) -> std::result::Result<(), i32> {
+    match (flags, id) {
+        (1, Some(_)) => return Err(errno(Error::Exists)),
+        (2, None) => return Err(NO_DATA),
+        (0..=2, _) => (),
+        _ => return Err(errno(Error::Invalid)),
+    }
+    Ok(())
+}
+fn set(v: &mut Image, r: &Request, owner: u64, name: &[u8], id: Option<u64>) -> Reply {
+    check_flags(r.mode, id)?;
+    let input = input(r)?;
     v.transaction(now(), |tx| {
         let id = match id {
             Some(i) => {
@@ -85,7 +93,9 @@ pub(super) fn call(s: &mut Session, r: &Request, op: i32) -> Reply {
     if op == 17 {
         return set(v, r, owner, name, id);
     }
-    let data = id.ok_or(NO_DATA)?;
+    existing(v, r, op, owner, name, id.ok_or(NO_DATA)?)
+}
+fn existing(v: &mut Image, r: &Request, op: i32, owner: u64, name: &[u8], data: u64) -> Reply {
     if op == 18 {
         v.transaction(now(), |tx| tx.remove_stream(owner, name))
             .map_err(errno)?;

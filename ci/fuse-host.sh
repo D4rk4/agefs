@@ -17,11 +17,17 @@ export PATH="$d/bin:$PATH"
 sh ci/fuse-smoke.sh
 mv "$d/agefs-fuse.coverage" "$d/agefs-fuse"
 export GCOV_PREFIX="$PWD/coverage" GCOV_PREFIX_STRIP=2
+probe=$(mktemp -d)
+trap 'rm -rf "$probe"' EXIT
+mkfs.agefs "$probe/image" 1
+agefs-fuse --probe "$probe/image"
+fsck.agefs -n "$probe/image"
 sh ci/fuse-smoke.sh
 docker run --rm -v "$PWD:/src" -w /src debian:13-slim sh -ec '
 apt-get update -qq
 apt-get install -y --no-install-recommends gcc >/dev/null
-gcov -b -c -o coverage host/fuse.c > coverage/gcov.txt
+gcov -b -c -o coverage tests/fuse_callbacks.c > coverage/gcov.txt
 cat coverage/gcov.txt
 mv fuse.c.gcov coverage/
-rm -f coverage/fuse.o'
+grep "#####" coverage/fuse.c.gcov || true
+rm -f coverage/fuse_callbacks.o'

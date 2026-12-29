@@ -33,18 +33,24 @@ struct Session {
 fn errno(error: Error) -> i32 {
     // Linux errno, independent of the build host.
     match error {
-        Error::NotFound => -2,
-        Error::Exists => -17,
-        Error::NotDirectory => -20,
-        Error::IsDirectory => -21,
-        Error::NotEmpty => -39,
         Error::ReadOnly => -30,
         Error::Exhausted => -28,
         Error::TooLarge => -27,
         Error::Busy => -16,
         Error::Unsupported => -95,
         Error::Invalid => -22,
-        Error::Scratch | Error::Io | Error::Corrupt => -5,
+
+        other => path_error(other),
+    }
+}
+fn path_error(e: Error) -> i32 {
+    match e {
+        Error::NotFound => -2,
+        Error::Exists => -17,
+        Error::NotDirectory => -20,
+        Error::IsDirectory => -21,
+        Error::NotEmpty => -39,
+        _ => -5,
     }
 }
 unsafe fn bytes<'a>(ptr: *const c_char) -> &'a [u8] {
@@ -159,7 +165,7 @@ fn change(v: &mut Image, r: &Request, op: i32) -> Result<()> {
         _ => Err(Error::Unsupported),
     })
 }
-fn dispatch(s: &mut Session, r: &mut Request, op: i32) -> Result<i32> {
+fn query(s: &mut Session, r: &mut Request, op: i32) -> Result<i32> {
     let v = &mut s.fs;
     match op {
         0 => r.fill(v.attr(r.resolve(v)?)?),
@@ -172,7 +178,14 @@ fn dispatch(s: &mut Session, r: &mut Request, op: i32) -> Result<i32> {
                 v.sync()?
             }
         }
-        3 => return transfer(v, r, false),
+        _ => return transfer(v, r, false),
+    }
+    Ok(0)
+}
+fn dispatch(s: &mut Session, r: &mut Request, op: i32) -> Result<i32> {
+    let v = &mut s.fs;
+    match op {
+        0..=3 => return query(s, r, op),
         _ if s.ro => return Err(Error::ReadOnly),
         4 => return transfer(v, r, true),
         5..=10 => namespace(v, r, op)?,

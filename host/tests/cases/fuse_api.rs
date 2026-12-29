@@ -168,3 +168,59 @@ fn callbacks_persist_and_enforce_access() {
     assert!(matches!(start(&path, true, 1), Err(Error::Invalid)));
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn xattr_limits_and_image_boundaries() {
+    use agefs::checkpoint::Device;
+    let path = std::env::temp_dir().join(format!("agefs-xattrs-{}", std::process::id()));
+    let mut fs = crate::create(&path, 2, agefs::Policy::Off).unwrap();
+    let owner = fs
+        .transaction(1, |t| {
+            let id = t.create(b"/item", false, 0o600, 0, 0)?;
+            t.create_stream(id, &[b'x'; 255])?;
+            let ads = t.create_stream(id, b"big")?;
+            t.write(ads, 65536, b"x")?;
+            Ok(id)
+        })
+        .unwrap();
+    let mut s = Session { fs, ro: true };
+    let mut r = Request {
+        path: null(),
+        second: c"user.agefs.stream.big".as_ptr(),
+        id: owner,
+        buffer: null_mut(),
+        size: 0,
+        offset: 0,
+        mode: 0,
+        uid: 0,
+        gid: 0,
+        links: 0,
+        mtime: 0,
+        ctime: 0,
+        blocks: 0,
+    };
+    unsafe {
+        assert_eq!(age_call(&mut s, 17, &mut r), -30);
+        assert_eq!(age_call(&mut s, 15, &mut r), -7);
+        assert_eq!(age_call(&mut s, 16, &mut r), 22);
+    }
+    s.fs.transaction(2, |t| {
+        for n in 0..300 {
+            t.create_stream(owner, format!("{n:0230}").as_bytes())?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    unsafe {
+        assert_eq!(age_call(&mut s, 16, &mut r), -7);
+    }
+    let mut d = s.fs.into_device();
+    assert_eq!(d.read(512, &mut [0; 1]), Err(Error::Invalid));
+    assert_eq!(d.write(511, &[1; 4097]), Err(Error::Invalid));
+    assert_eq!(errno(Error::Exhausted), -28);
+    for e in [Error::Io, Error::Corrupt, Error::Scratch] {
+        assert_eq!(errno(e), -5);
+    }
+    drop(d);
+    std::fs::remove_file(path).unwrap();
+}

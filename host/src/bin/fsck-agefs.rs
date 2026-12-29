@@ -21,9 +21,7 @@ fn check(path: &Path, repair: bool) -> Result<u8> {
     // Verify both roots under the same exclusive lock.
     let blocks = v.blocks();
     let checked = agefs_host::Image::open(v.into_device(), blocks, Limits::WYSE, true)?;
-    if !checked.healthy() {
-        return Err(Error::Corrupt);
-    }
+    checked.healthy().then_some(()).ok_or(Error::Corrupt)?;
     println!("redundant header rebuilt and verified");
     Ok(1)
 }
