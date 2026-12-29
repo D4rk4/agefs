@@ -9,6 +9,17 @@ pub struct Transaction<'a, D> {
 }
 
 impl<D: Device> Volume<D> {
+    fn publish_checked(
+        &mut self,
+        state: State,
+        dirty: BTreeMap<(u64, u64), Vec<u8>>,
+    ) -> Result<()> {
+        let result = self.publish(state, dirty);
+        if result == Err(Error::Io) {
+            self.stopped = true;
+        }
+        result
+    }
     /// A successful call has completed BOTH durability barriers. Drop this
     /// handle and remount after a failure during publication.
     pub fn transaction<T>(
@@ -16,9 +27,7 @@ impl<D: Device> Volume<D> {
         now: i64,
         edit: impl FnOnce(&mut Transaction<'_, D>) -> Result<T>,
     ) -> Result<T> {
-        if self.read_only() {
-            return Err(Error::ReadOnly);
-        }
+        self.allow_change()?;
         let mut tx = Transaction {
             dev: &mut self.dev,
             state: self.current.state.clone(),
@@ -28,7 +37,7 @@ impl<D: Device> Volume<D> {
         };
         let result = edit(&mut tx)?;
         let Transaction { state, dirty, .. } = tx;
-        self.publish(state, dirty)?;
+        self.publish_checked(state, dirty)?;
         Ok(result)
     }
 }
@@ -110,6 +119,16 @@ impl<D: Device> Transaction<'_, D> {
     pub fn remove(&mut self, path: &[u8], directory: bool) -> Result<()> {
         let (p, name) = self.parent(path)?;
         let id = *self.state.directory(p)?.get(name).ok_or(Error::NotFound)?;
+        if self.removable(id, directory)? {
+            self.discard_file(id);
+        } else {
+            let n = self.state.edit(id)?;
+            n.attr.links -= 1;
+            n.attr.ctime = self.now;
+        }
+        self.detach(p, name, directory)
+    }
+    fn removable(&self, id: u64, directory: bool) -> Result<bool> {
         let n = self.state.node(id)?;
         if n.attr.directory() != directory {
             return Err(if directory {
@@ -121,20 +140,9 @@ impl<D: Device> Transaction<'_, D> {
         if !n.names.is_empty() {
             return Err(Error::NotEmpty);
         }
-        if directory || n.attr.links == 1 {
-            self.discard_file(id);
-        } else {
-            let n = self.state.edit(id)?;
-            n.attr.links -= 1;
-            n.attr.ctime = self.now;
-        }
-        self.detach(p, name, directory)
+        Ok(directory || n.attr.links == 1)
     }
-    pub fn rename(&mut self, src: &[u8], dst: &[u8], no_replace: bool) -> Result<()> {
-        let (p, a) = self.parent(src)?;
-        let (q, b) = self.parent(dst)?;
-        let id = *self.state.directory(p)?.get(a).ok_or(Error::NotFound)?;
-        let dir = self.state.node(id)?.attr.directory();
+    fn check_move(&self, id: u64, q: u64, dir: bool) -> Result<()> {
         if dir {
             let mut queue = vec![id];
             while let Some(d) = queue.pop() {
@@ -145,14 +153,46 @@ impl<D: Device> Transaction<'_, D> {
                 queue.extend(node.names.values().copied());
             }
         }
-        if let Some(&target) = self.state.directory(q)?.get(b) {
+        Ok(())
+    }
+    fn replace(
+        &mut self,
+        id: u64,
+        dst: &[u8],
+        target: Option<u64>,
+        no_replace: bool,
+        dir: bool,
+    ) -> Result<bool> {
+        if let Some(target) = target {
             if no_replace {
                 return Err(Error::Exists);
             }
             if target == id {
-                return Ok(());
+                return Ok(false);
             }
             self.remove(dst, dir)?;
+        }
+        Ok(true)
+    }
+    fn origin(&self, parent: u64, name: &[u8]) -> Result<(u64, bool)> {
+        let id = *self
+            .state
+            .directory(parent)?
+            .get(name)
+            .ok_or(Error::NotFound)?;
+        Ok((id, self.state.node(id)?.attr.directory()))
+    }
+    fn destination(&self, id: u64, dir: bool, q: u64, b: &[u8]) -> Result<Option<u64>> {
+        self.check_move(id, q, dir)?;
+        Ok(self.state.directory(q)?.get(b).copied())
+    }
+    pub fn rename(&mut self, src: &[u8], dst: &[u8], no_replace: bool) -> Result<()> {
+        let (p, a) = self.parent(src)?;
+        let (q, b) = self.parent(dst)?;
+        let (id, dir) = self.origin(p, a)?;
+        let target = self.destination(id, dir, q, b)?;
+        if !self.replace(id, dst, target, no_replace, dir)? {
+            return Ok(());
         }
         self.detach(p, a, dir)?;
         self.state.edit(id)?.attr.ctime = self.now;
@@ -247,19 +287,24 @@ impl<D: Device> Transaction<'_, D> {
             return Err(Error::IsDirectory);
         }
         if size < n.attr.size {
-            let unit = self.unit as u64;
-            let stop = size.div_ceil(unit);
-            let last = size / unit;
-            if size % unit != 0
-                && (n.records.contains_key(&last) || self.dirty.contains_key(&(id, last)))
-            {
-                self.buffer(id, last, false)?[(size % unit) as usize..].fill(0);
-            }
-            self.dirty.retain(|&(owner, i), _| owner != id || i < stop);
-            let n = self.state.edit(id)?;
-            n.records.split_off(&stop);
-            n.attr.allocated = n.records.values().map(|r| r.blocks()).sum();
+            self.shrink(id, size)?;
         }
         self.resize(id, size)
+    }
+    fn shrink(&mut self, id: u64, size: u64) -> Result<()> {
+        let n = self.state.node(id)?;
+        let unit = self.unit as u64;
+        let stop = size.div_ceil(unit);
+        let last = size / unit;
+        if size % unit != 0
+            && (n.records.contains_key(&last) || self.dirty.contains_key(&(id, last)))
+        {
+            self.buffer(id, last, false)?[(size % unit) as usize..].fill(0);
+        }
+        self.dirty.retain(|&(owner, i), _| owner != id || i < stop);
+        let n = self.state.edit(id)?;
+        n.records.split_off(&stop);
+        n.attr.allocated = n.records.values().map(|r| r.blocks()).sum();
+        Ok(())
     }
 }

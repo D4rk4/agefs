@@ -14,6 +14,7 @@ struct Ram {
     fault: u8,
     batches: Vec<(usize, usize)>,
     flushes: usize,
+    zoned: bool,
 }
 impl Ram {
     fn new(n: usize) -> Self {
@@ -25,6 +26,7 @@ impl Ram {
             fault: 0,
             batches: vec![],
             flushes: 0,
+            zoned: false,
         }
     }
     fn persist(&mut self, how: u8) {
@@ -51,7 +53,11 @@ impl Ram {
 }
 impl Device for Ram {
     fn write_model(&self) -> WriteModel {
-        WriteModel::Random
+        if self.zoned {
+            WriteModel::SequentialRequired
+        } else {
+            WriteModel::Random
+        }
     }
     fn read(&mut self, b: u64, d: &mut [u8]) -> Result<()> {
         let p = b as usize * BLOCK;
@@ -663,7 +669,7 @@ fn nt_streams_have_independent_handles_and_one_owner() {
     w.close(s, 12).unwrap();
     assert_eq!(w.volume().lookup(b"/Dir/Data"), Err(Error::NotFound));
     assert_eq!(w.volume().attr(id).unwrap().links, 1);
-    assert!(w.volume().stream(id, b"Zone.Identifier").is_ok());
+    assert!(w.into_volume().stream(id, b"Zone.Identifier").is_ok());
 }
 #[test]
 fn nt_paths_do_not_alias_invalid_or_ambiguous_names() {
@@ -707,4 +713,169 @@ fn nt_paths_do_not_alias_invalid_or_ambiguous_names() {
     let h = w.open(&p, 3, 7, Overwrite, 3).unwrap();
     assert_eq!(w.read(h, 0, &mut [0; 1]), Ok(0));
     w.close(h, 4).unwrap();
+}
+
+#[test]
+fn incompatible_media_and_capacity_reserve() {
+    let mut d = Ram::new(32);
+    d.stable[..4].copy_from_slice(b"AGE1");
+    assert!(matches!(mount(d), Err(Error::Unsupported)));
+    let mut d = Ram::new(32);
+    d.zoned = true;
+    let new = |d, p| Volume::format(d, 32, [1; 16], p, Limits::WYSE, (0, 0), 0);
+    assert!(matches!(new(d, Policy::Off), Err(Error::ReadOnly)));
+    #[cfg(not(feature = "host-zstd"))]
+    assert!(matches!(
+        new(Ram::new(32), Policy::Zstd),
+        Err(Error::Unsupported)
+    ));
+    let mut v = format(32, Policy::Off);
+    let room = v.free_blocks() as usize;
+    let old = v.generation();
+    assert_eq!(
+        v.transaction(2, |t| {
+            let id = t.create(b"/full", false, 0, 0, 0)?;
+            t.write(id, 0, &vec![1; (room - 2) * BLOCK])
+        }),
+        Err(Error::Exhausted)
+    );
+    assert_eq!(v.generation(), old);
+    assert_eq!(v.lookup(b"/full"), Err(Error::NotFound));
+}
+#[test]
+fn fallback_preserves_readonly_when_new_payload_is_damaged() {
+    let mut v = format(64, Policy::Zle);
+    v.transaction(1, |t| {
+        let id = t.create(b"/x", false, 0, 0, 0)?;
+        t.write(id, 0, b"not-zero")
+    })
+    .unwrap();
+    let mut d = v.into_device();
+    let slot = if u64at(&d, 8) > u64at(&d, BLOCK + 8) {
+        0
+    } else {
+        1
+    };
+    let index = u64at(&d, slot * BLOCK + 128);
+    let page = u64at(&d, index * BLOCK + 40);
+    let record = u64at(&d, page * BLOCK + 16 + 56 + 10 + 56 + 8);
+    d.stable[record * BLOCK] ^= 1;
+    d.stable[slot * BLOCK + 64] = 1;
+    reseal(&mut d, slot);
+    let mut fast = Volume::open(d.clone(), 64, Limits::WYSE, false).unwrap();
+    assert_eq!(fast.read(2, 0, &mut [0; 8]), Err(Error::Corrupt));
+    let mut scrub = mount(d).unwrap();
+    assert!(!scrub.healthy());
+    assert_eq!(scrub.repair(), Err(Error::ReadOnly));
+}
+#[test]
+fn nonzero_tail_is_invalid_even_after_rehash() {
+    let mut v = format(64, Policy::Off);
+    v.transaction(1, |t| {
+        let id = t.create(b"/x", false, 0, 0, 0)?;
+        t.write(id, 0, b"old")
+    })
+    .unwrap();
+    let mut d = v.into_device();
+    let slot = if u64at(&d, 8) > u64at(&d, BLOCK + 8) {
+        0
+    } else {
+        1
+    };
+    let index = u64at(&d, slot * BLOCK + 128);
+    let page = u64at(&d, index * BLOCK + 40);
+    let entry = page * BLOCK + 16 + 56 + 10 + 56;
+    let record = u64at(&d, entry + 8);
+    d.stable[record * BLOCK + 8] = 1;
+    block_digest(&mut d, record, entry + 21);
+    block_digest(&mut d, page, index * BLOCK + 48);
+    block_digest(&mut d, index, slot * BLOCK + 136);
+    reseal(&mut d, slot);
+    assert!(Volume::open(d.clone(), 64, Limits::WYSE, false)
+        .unwrap()
+        .healthy());
+    assert!(!mount(d).unwrap().healthy());
+}
+#[test]
+fn io_failure_stops_publication_until_remount() {
+    let mut d = format(64, Policy::Off).into_device();
+    d.fail = d.events + 1;
+    let mut v = mount(d).unwrap();
+    assert_eq!(
+        v.transaction(3, |t| t.create(b"/never", false, 0, 0, 0)),
+        Err(Error::Io)
+    );
+    assert!(v.read_only());
+    assert_eq!(v.sync(), Err(Error::Io));
+    assert_eq!(v.transaction(4, |_| Ok(())), Err(Error::ReadOnly));
+}
+#[test]
+fn delete_both_on_last_stream_and_discard_dirty_records() {
+    use agefs::windows::{Disposition::Existing, Session};
+    let mut v = format(128, Policy::Off);
+    let id = v
+        .transaction(1, |t| {
+            let id = t.create(b"/owner", false, 0, 0, 0)?;
+            t.create_stream(id, b"keep")?;
+            let temp = t.create_stream(id, b"temp")?;
+            t.write(temp, 0, b"not persisted")?;
+            t.write(id, 0, b"YES")?;
+            t.remove_stream(id, b"temp")?;
+            Ok(id)
+        })
+        .unwrap();
+    assert_eq!(contents(&mut v, b"/owner"), b"YES");
+    assert_eq!(v.lookup(b"relative"), Err(Error::Invalid));
+    assert_eq!(
+        v.transaction(2, |tx| tx.link(id, b"/owner")),
+        Err(Error::Exists)
+    );
+    assert_eq!(
+        v.transaction(2, |tx| tx.remove(b"/owner", true)),
+        Err(Error::NotDirectory)
+    );
+    assert_eq!(
+        v.transaction(2, |tx| tx.remove(b"/", false)),
+        Err(Error::Invalid)
+    );
+    let table = nt_table();
+    let mut nt = Session::new(v, &table);
+    let b = nt.open(&wide(r"\owner"), 0x10000, 7, Existing, 2).unwrap();
+    let s = nt
+        .open(&wide(r"\owner:keep"), 0x10000, 7, Existing, 2)
+        .unwrap();
+    nt.delete_on_close(s).unwrap();
+    nt.delete_on_close(b).unwrap();
+    nt.close(b, 3).unwrap();
+    nt.close(s, 3).unwrap();
+    assert_eq!(nt.volume().inode_count(), 1);
+    assert_eq!(nt.volume().lookup(b"/owner"), Err(Error::NotFound));
+}
+
+#[test]
+fn nt_failed_last_close_does_not_forget_handle_or_publish_unlink() {
+    use agefs::windows::{Disposition::Existing, Fault, Session};
+    let mut v = format(64, Policy::Off);
+    let id = v
+        .transaction(1, |t| {
+            t.create(b"/dir", true, 0o700, 0, 0)?;
+            t.create(b"/dir/name", false, 0, 0, 0)
+        })
+        .unwrap();
+    assert_eq!(
+        v.transaction(2, |tx| tx.remove(b"/dir", false)),
+        Err(Error::IsDirectory)
+    );
+    let mut d = v.into_device();
+    d.fail = d.events + 1;
+    let table = nt_table();
+    let mut nt = Session::new(mount(d).unwrap(), &table);
+    let h = nt
+        .open(&wide(r"\dir\name"), 0x10000, 7, Existing, 3)
+        .unwrap();
+    nt.delete_on_close(h).unwrap();
+    assert_eq!(nt.close(h, 4), Err(Fault::Fs(Error::Io)));
+    assert_eq!(nt.file_id(h), Ok(id));
+    let v = mount(nt.into_volume().into_device().power_cut()).unwrap();
+    assert_eq!(v.lookup(b"/dir/name"), Ok(id));
 }

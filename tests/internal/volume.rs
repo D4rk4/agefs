@@ -148,6 +148,9 @@ fn stream_graph_and_catalog_corruption() {
     s.edit(3).unwrap().owner = Some(2);
     check(&s).unwrap();
     let data = s.serialize().unwrap();
+    let saved = State::deserialize(&data, true).unwrap();
+    check(&saved).unwrap();
+    assert_eq!(saved.stream(2, b"ad"), Ok(3));
     assert!(State::deserialize(&data, false).is_err());
     let start = data.len() - 27;
     for i in start..data.len() {
@@ -174,4 +177,41 @@ fn stream_graph_and_catalog_corruption() {
     }
     s.streams.insert((1, b"copy".to_vec()), 3);
     assert!(check(&s).is_err());
+}
+
+#[test]
+fn enforce_catalog_budget_for_objects_and_names() {
+    let mut s = state();
+    let limit = s.serialize().unwrap().len();
+    assert_eq!(s.encode_catalog(limit - 1), Err(Error::TooLarge));
+    s.streams.insert((2, b"metadata".to_vec()), 3);
+    assert_eq!(s.encode_catalog(limit + 8), Err(Error::TooLarge));
+}
+#[test]
+fn validate_supported_record_policies_and_missing_stream_ids() {
+    let mut s = state();
+    for (codec, policy) in [(Codec::Zle, Policy::Zle), (Codec::Zstd, Policy::Zstd)] {
+        let rec = s.edit(2).unwrap().records.get_mut(&0).unwrap();
+        rec.codec = codec;
+        rec.stored = 12;
+        let geo = Geometry {
+            blocks: 64,
+            uuid: [0; 16],
+            policy,
+            compatible: 0,
+            ro: 0,
+        };
+        s.validate(geo, &mut Map::new(64).unwrap()).unwrap();
+        let data = s.serialize().unwrap();
+        assert_eq!(
+            State::deserialize(&data, false).is_ok(),
+            codec != Codec::Zstd || cfg!(feature = "host-zstd")
+        );
+    }
+    let mut s = state();
+    s.streams.insert((2, b"no-target".to_vec()), 500);
+    assert!(matches!(
+        State::deserialize(&s.serialize().unwrap(), true),
+        Err(Error::Corrupt)
+    ));
 }

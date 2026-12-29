@@ -127,31 +127,60 @@ pub fn encode<'a>(
     scratch: &'a mut [u8],
 ) -> Result<(Codec, &'a [u8])> {
     let n = input.len();
+    check_length(n)?;
+    match policy {
+        Policy::Off => Ok((Codec::Raw, input)),
+        Policy::Zle => compress(input, scratch, Codec::Zle, pack),
+        #[cfg(feature = "host-zstd")]
+        Policy::Zstd => compress(input, scratch, Codec::Zstd, zstd::pack),
+        #[cfg(not(feature = "host-zstd"))]
+        Policy::Zstd => compress(input, scratch, Codec::Zstd, |_, _| None),
+    }
+}
+fn check_length(n: usize) -> Result<()> {
     if n == 0 || n > MAX || n % BLOCK != 0 {
         return Err(Error::Invalid);
     }
-    if policy == Policy::Off {
-        return Ok((Codec::Raw, input));
-    }
+    Ok(())
+}
+fn compress<'a>(
+    input: &'a [u8],
+    scratch: &'a mut [u8],
+    codec: Codec,
+    encode: impl FnOnce(&[u8], &mut [u8]) -> Option<usize>,
+) -> Result<(Codec, &'a [u8])> {
+    let n = input.len();
     if input.iter().all(|&b| b == 0) {
         return Ok((Codec::Hole, &[]));
     }
     if n == BLOCK {
         return Ok((Codec::Raw, input));
     }
+    #[cfg(not(feature = "host-zstd"))]
+    if codec == Codec::Zstd {
+        return Err(Error::Unsupported);
+    }
     let dst = scratch.get_mut(..n - BLOCK).ok_or(Error::Scratch)?;
-    let (codec, len) = match policy {
-        Policy::Off => unreachable!(),
-        Policy::Zle => (Codec::Zle, pack(input, dst)),
-        #[cfg(feature = "host-zstd")]
-        Policy::Zstd => (Codec::Zstd, zstd::pack(input, dst)),
-        #[cfg(not(feature = "host-zstd"))]
-        Policy::Zstd => return Err(Error::Unsupported),
-    };
+    let len = encode(input, dst);
     Ok(match len {
         Some(k) => (codec, &dst[..k]),
         None => (Codec::Raw, input),
     })
+}
+
+fn run_end(src: &[u8], mut i: usize, zeros: bool) -> usize {
+    let end = (i + 128).min(src.len());
+
+    if zeros {
+        while i < end && src[i] == 0 {
+            i += 1
+        }
+    } else {
+        while i < end && !(src[i] == 0 && src.get(i + 1) == Some(&0)) {
+            i += 1
+        }
+    }
+    i
 }
 
 // High bit marks a zero run. Low seven bits store length minus one.
@@ -160,17 +189,8 @@ fn pack(src: &[u8], dst: &mut [u8]) -> Option<usize> {
     let (mut i, mut j) = (0, 0);
     while i < src.len() {
         let start = i;
-        let end = (i + 128).min(src.len());
         let zeros = src[i] == 0;
-        if zeros {
-            while i < end && src[i] == 0 {
-                i += 1
-            }
-        } else {
-            while i < end && !(src[i] == 0 && src.get(i + 1) == Some(&0)) {
-                i += 1
-            }
-        }
+        i = run_end(src, i, zeros);
         let len = i - start;
         *dst.get_mut(j)? = (len - 1) as u8 | if zeros { 128 } else { 0 };
         j += 1;
@@ -182,31 +202,34 @@ fn pack(src: &[u8], dst: &mut [u8]) -> Option<usize> {
     Some(j)
 }
 
-pub fn decode(codec: Codec, mut src: &[u8], out: &mut [u8]) -> Result<()> {
-    if out.is_empty() || out.len() > MAX || out.len() % BLOCK != 0 {
+fn unpack(mut src: &[u8], out: &mut [u8]) -> Result<()> {
+    let mut tail = out;
+    while let Some((&token, rest)) = src.split_first() {
+        let n = (token as usize & 127) + 1;
+        let (head, next) = tail.split_at_mut_checked(n).ok_or(Error::Invalid)?;
+        tail = next;
+        if token & 128 != 0 {
+            head.fill(0);
+            src = rest
+        } else {
+            let (lit, next) = rest.split_at_checked(n).ok_or(Error::Invalid)?;
+            head.copy_from_slice(lit);
+            src = next
+        }
+    }
+    if !tail.is_empty() {
         return Err(Error::Invalid);
     }
+
+    Ok(())
+}
+pub fn decode(codec: Codec, src: &[u8], out: &mut [u8]) -> Result<()> {
+    check_length(out.len())?;
     match codec {
         Codec::Raw if src.len() == out.len() => out.copy_from_slice(src),
         Codec::Hole if src.is_empty() => out.fill(0),
         Codec::Zle if src.len() <= out.len() - BLOCK => {
-            let mut tail = out;
-            while let Some((&token, rest)) = src.split_first() {
-                let n = (token as usize & 127) + 1;
-                let (head, next) = tail.split_at_mut_checked(n).ok_or(Error::Invalid)?;
-                tail = next;
-                if token & 128 != 0 {
-                    head.fill(0);
-                    src = rest
-                } else {
-                    let (lit, next) = rest.split_at_checked(n).ok_or(Error::Invalid)?;
-                    head.copy_from_slice(lit);
-                    src = next
-                }
-            }
-            if !tail.is_empty() {
-                return Err(Error::Invalid);
-            }
+            return unpack(src, out);
         }
         Codec::Zstd if !src.is_empty() && src.len() <= out.len() - BLOCK => {
             #[cfg(feature = "host-zstd")]
@@ -229,3 +252,7 @@ pub mod wyse {
     pub const CACHE_LIMIT: usize = 8 * 1024 * 1024;
     pub const DIRTY_LIMIT: usize = 2 * 1024 * 1024;
 }
+
+#[cfg(test)]
+#[path = "../tests/internal/codec.rs"]
+mod codec_tests;

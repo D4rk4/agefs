@@ -62,7 +62,7 @@ fn checked_page(
     }
     Ok(())
 }
-fn load(dev: &mut impl Device, blocks: u64, slot: u8, verify: bool) -> Result<Snapshot> {
+fn read_header(dev: &mut impl Device, slot: u8) -> Result<[u8; BLOCK]> {
     let mut h = [0; BLOCK];
     dev.read(slot.into(), &mut h)?;
     if (&h[..4] == b"AGE1" || &h[..4] == b"AGE0") && h[CHECK..].iter().all(|&b| b == 0) {
@@ -71,30 +71,22 @@ fn load(dev: &mut impl Device, blocks: u64, slot: u8, verify: bool) -> Result<Sn
     if hash(&h[..CHECK]) != h[CHECK..] {
         return Err(Error::Corrupt);
     }
+    Ok(h)
+}
+fn check_features(h: &[u8; BLOCK]) -> Result<()> {
     if &h[..4] != MAGIC
         || h[6] != 1
         || h[7] != 0
-        || u64_at(&h, 72) & !streams::NAMED_DATA != 0
-        || u64_at(&h, 120) != 0
+        || u64_at(h, 72) & !streams::NAMED_DATA != 0
+        || u64_at(h, 120) != 0
         || h[168..CHECK].iter().any(|&v| v != 0)
     {
         return Err(Error::Unsupported);
     }
-    if u64_at(&h, 16) != blocks {
-        return Err(Error::Invalid);
-    }
-    let generation = u64_at(&h, 8);
-    let len = u64_at(&h, 40);
-    let cursor = u64_at(&h, 48);
-    if h[4] != slot
-        || generation == 0
-        || len == 0
-        || len > MAX_CATALOG as u64
-        || len > blocks * BLOCK as u64
-        || !(2..blocks).contains(&cursor)
-    {
-        return Err(Error::Corrupt);
-    }
+    Ok(())
+}
+fn geometry(h: &[u8; BLOCK], blocks: u64) -> Result<Geometry> {
+    check_features(h)?;
     let geo = Geometry {
         blocks,
         uuid: h[24..40].try_into().unwrap(),
@@ -104,17 +96,41 @@ fn load(dev: &mut impl Device, blocks: u64, slot: u8, verify: bool) -> Result<Sn
             2 if cfg!(feature = "host-zstd") => Policy::Zstd,
             _ => return Err(Error::Unsupported),
         },
-        compatible: u64_at(&h, 56),
-        ro: u64_at(&h, 64) | u64::from(h[80..120].iter().any(|&v| v != 0)),
+        compatible: u64_at(h, 56),
+        ro: u64_at(h, 64) | u64::from(h[80..120].iter().any(|&v| v != 0)),
     };
-    let mut used = Map::new(blocks)?;
-    used.cursor = cursor;
+    Ok(geo)
+}
+fn dimensions(h: &[u8; BLOCK], blocks: u64, slot: u8) -> Result<(u64, usize, u64)> {
+    if u64_at(h, 16) != blocks {
+        return Err(Error::Invalid);
+    }
+    let generation = u64_at(h, 8);
+    let len = u64_at(h, 40);
+    let cursor = u64_at(h, 48);
+    if h[4] != slot
+        || generation == 0
+        || len == 0
+        || len > MAX_CATALOG as u64
+        || len > blocks * BLOCK as u64
+        || !(2..blocks).contains(&cursor)
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok((generation, len as usize, cursor))
+}
+fn index_pages(
+    dev: &mut impl Device,
+    used: &mut Map,
+    mut head: Pointer,
+    count: usize,
+) -> Result<Vec<Pointer>> {
     let mut pages = Vec::new();
-    let mut head = pointer(&h, 128);
+
     let mut buf = [0; BLOCK];
-    let count = (len as usize).div_ceil(BLOCK);
+
     while pages.len() < count {
-        checked_page(dev, head, &mut used, &mut buf)?;
+        checked_page(dev, head, used, &mut buf)?;
         let take = POINTERS.min(count - pages.len());
         for i in 1..=take {
             pages.push(pointer(&buf, i * 40));
@@ -124,26 +140,73 @@ fn load(dev: &mut impl Device, blocks: u64, slot: u8, verify: bool) -> Result<Sn
     if head.block != 0 || head.digest != [0; 32] {
         return Err(Error::Corrupt);
     }
-    let mut bytes = Vec::with_capacity(count * BLOCK);
-    for &p in &pages {
-        checked_page(dev, p, &mut used, &mut buf)?;
+    Ok(pages)
+}
+fn read_catalog(
+    dev: &mut impl Device,
+    used: &mut Map,
+    pages: &[Pointer],
+    len: usize,
+    named: bool,
+) -> Result<State> {
+    let mut buf = [0; BLOCK];
+    let mut bytes = Vec::with_capacity(pages.len() * BLOCK);
+    for &p in pages {
+        checked_page(dev, p, used, &mut buf)?;
         bytes.extend_from_slice(&buf);
     }
-    let state = State::deserialize(&bytes[..len as usize], u64_at(&h, 72) != 0)?;
-    state.validate(geo, &mut used)?;
-    if verify {
-        let mut unit = vec![0; geo.unit()];
-        for n in state.nodes.values() {
-            for (&index, &rec) in &n.records {
-                load_record(dev, rec, &mut unit)?;
-                let valid =
-                    (n.attr.size - index * geo.unit() as u64).min(geo.unit() as u64) as usize;
-                if unit[valid..].iter().any(|&b| b != 0) {
-                    return Err(Error::Corrupt);
-                }
+    State::deserialize(&bytes[..len], named)
+}
+fn scrub(dev: &mut impl Device, state: &State, geo: Geometry) -> Result<()> {
+    let mut unit = vec![0; geo.unit()];
+    for n in state.nodes.values() {
+        for (&index, &rec) in &n.records {
+            load_record(dev, rec, &mut unit)?;
+            let valid = (n.attr.size - index * geo.unit() as u64).min(geo.unit() as u64) as usize;
+            if unit[valid..].iter().any(|&b| b != 0) {
+                return Err(Error::Corrupt);
             }
         }
     }
+
+    Ok(())
+}
+impl State {
+    fn checked_bytes(&self, geo: Geometry, used: &mut Map) -> Result<Vec<u8>> {
+        self.validate(geo, used)?;
+        self.serialize()
+    }
+    fn check(
+        &self,
+        dev: &mut impl Device,
+        geo: Geometry,
+        used: &mut Map,
+        verify: bool,
+    ) -> Result<()> {
+        self.validate(geo, used)?;
+        if verify {
+            scrub(dev, self, geo)?;
+        }
+        Ok(())
+    }
+}
+fn load(
+    dev: &mut impl Device,
+    blocks: u64,
+    slot: u8,
+    verify: bool,
+    readonly: &mut bool,
+) -> Result<Snapshot> {
+    let h = read_header(dev, slot)?;
+    let geo = geometry(&h, blocks)?;
+    // An authenticated read-only guard survives fallback to an older snapshot.
+    *readonly |= geo.ro != 0;
+    let (generation, len, cursor) = dimensions(&h, blocks, slot)?;
+    let mut used = Map::new(blocks)?;
+    used.cursor = cursor;
+    let pages = index_pages(dev, &mut used, pointer(&h, 128), len.div_ceil(BLOCK))?;
+    let state = read_catalog(dev, &mut used, &pages, len, u64_at(&h, 72) != 0)?;
+    state.check(dev, geo, &mut used, verify)?;
     Ok(Snapshot {
         state,
         generation,
@@ -164,15 +227,83 @@ struct Writer<'a, D> {
     data: Vec<u8>,
 }
 impl<D: Device> Writer<'_, D> {
+    fn records(
+        &mut self,
+        state: &mut State,
+        geo: Geometry,
+        dirty: BTreeMap<(u64, u64), Vec<u8>>,
+    ) -> Result<bool> {
+        let mut scratch = vec![0; geo.unit() - BLOCK];
+        let mut allocated = false;
+        for ((id, index), buf) in dirty {
+            let node = state.edit(id)?;
+            if let Some(old) = node.records.remove(&index) {
+                node.attr.allocated -= old.blocks();
+            }
+            if buf.iter().all(|&b| b == 0) {
+                continue;
+            }
+            let (codec, data) = encode(&buf, geo.policy, &mut scratch)?;
+            let ptr = self.store(data)?;
+            let r = Record {
+                ptr,
+                stored: data.len() as u32,
+                codec,
+            };
+            node.attr.allocated += r.blocks();
+            node.records.insert(index, r);
+            allocated = true;
+        }
+        Ok(allocated)
+    }
+    fn pages(&mut self, bytes: &[u8], old: &[Pointer], used: &mut Map) -> Result<Vec<Pointer>> {
+        let mut pages = Vec::new();
+        let mut buf = [0; BLOCK];
+        for (i, page) in bytes.chunks(BLOCK).enumerate() {
+            buf[..page.len()].copy_from_slice(page);
+            buf[page.len()..].fill(0);
+            let p = match old.get(i) {
+                Some(p) if p.digest == hash(&buf) => *p,
+                _ => self.store(&buf)?,
+            };
+            used.claim(p.block, 1)?;
+            pages.push(p);
+        }
+        Ok(pages)
+    }
+    fn index(&mut self, pages: &[Pointer], used: &mut Map, grew: bool) -> Result<Pointer> {
+        let mut buf = [0; BLOCK];
+        let mut head = Pointer {
+            block: 0,
+            digest: [0; 32],
+        };
+        for chunk in pages.chunks(POINTERS).rev() {
+            buf.fill(0);
+            set_pointer(&mut buf, 0, head);
+            for (i, &p) in chunk.iter().enumerate() {
+                set_pointer(&mut buf, (i + 1) * 40, p);
+            }
+            head = self.store(&buf)?;
+            used.claim(head.block, 1)?;
+        }
+        self.finish(used, pages.len(), grew)?;
+        Ok(head)
+    }
+    fn finish(&mut self, used: &mut Map, pages: usize, grew: bool) -> Result<()> {
+        if grew && self.free.free() < (pages + pages.div_ceil(POINTERS)) as u64 {
+            return Err(Error::Exhausted);
+        }
+        used.cursor = self.free.cursor;
+        self.drain()
+    }
     fn drain(&mut self) -> Result<()> {
         let mut commands = [io::Run::default(); 32];
         let mut input = &self.writes[..];
         let mut bytes = &self.data[..];
         while !input.is_empty() {
             let batch = io::plan(input, &mut commands, self.limits)?;
-            if batch.consumed == 0 {
-                return Err(Error::Invalid);
-            }
+            // Validated nonzero limits and nonempty input guarantee progress.
+            debug_assert_ne!(batch.consumed, 0);
             let runs = &commands[..batch.commands];
             let n = runs.iter().map(|r| r.blocks as usize * BLOCK).sum();
             let (part, tail) = bytes.split_at(n);
@@ -209,8 +340,45 @@ impl<D: Device> Writer<'_, D> {
         })
     }
 }
+fn format_target(dev: &mut impl Device, policy: Policy) -> Result<()> {
+    if dev.write_model() == WriteModel::SequentialRequired {
+        return Err(Error::ReadOnly);
+    }
+    #[cfg(feature = "host-zstd")]
+    let _ = policy;
+    #[cfg(not(feature = "host-zstd"))]
+    if policy == Policy::Zstd {
+        return Err(Error::Unsupported);
+    }
+    for slot in 0..2 {
+        let mut buf = [0; BLOCK];
+        dev.read(slot, &mut buf)?;
+        if buf != [0; BLOCK] {
+            return Err(Error::Exists);
+        }
+    }
+    Ok(())
+}
+fn order(active: &mut Snapshot, s: &mut Snapshot) -> Result<()> {
+    if active.generation.abs_diff(s.generation) != 1
+        || active.geo.uuid != s.geo.uuid
+        || active.geo.policy != s.geo.policy
+    {
+        return Err(Error::Corrupt);
+    }
+    if s.generation > active.generation {
+        core::mem::swap(active, s);
+    }
+    Ok(())
+}
+fn check_image(blocks: u64, limits: Limits) -> Result<()> {
+    if !(32..=1 << 28).contains(&blocks) {
+        return Err(Error::Invalid);
+    }
+    check_limits(limits)
+}
 fn check_limits(limits: Limits) -> Result<()> {
-    if limits.depth == 0 || limits.blocks == 0 || limits.segments == 0 {
+    if limits.depth == 0 || !limits.usable() {
         return Err(Error::Invalid);
     }
     Ok(())
@@ -228,20 +396,8 @@ impl<D: Device> Volume<D> {
         now: i64,
     ) -> Result<Self> {
         check_limits(limits)?;
-        if dev.write_model() == WriteModel::SequentialRequired {
-            return Err(Error::ReadOnly);
-        }
-        if policy == Policy::Zstd && !cfg!(feature = "host-zstd") {
-            return Err(Error::Unsupported);
-        }
         let used = Map::new(blocks)?;
-        for slot in 0..2 {
-            let mut buf = [0; BLOCK];
-            dev.read(slot, &mut buf)?;
-            if buf != [0; BLOCK] {
-                return Err(Error::Exists);
-            }
-        }
+        format_target(&mut dev, policy)?;
         let root = Node::new(ROOT, DIRECTORY | 0o755, owner.0, owner.1, now);
         let state = State {
             streams: BTreeMap::new(),
@@ -280,29 +436,18 @@ impl<D: Device> Volume<D> {
     /// Always verify metadata and reachability. Full scans additionally read,
     /// verify and decode every live record of both roots.
     pub fn open(mut dev: D, blocks: u64, limits: Limits, verify: bool) -> Result<Self> {
-        check_limits(limits)?;
-        if !(32..=1 << 28).contains(&blocks) {
-            return Err(Error::Invalid);
-        }
+        check_image(blocks, limits)?;
         let mut best: Option<Snapshot> = None;
         let mut previous = None;
         let mut readonly = dev.write_model() == WriteModel::SequentialRequired;
         for i in 0..2 {
-            let mut s = match load(&mut dev, blocks, i, verify) {
+            let mut s = match load(&mut dev, blocks, i, verify, &mut readonly) {
                 Err(Error::Corrupt) => continue,
                 other => other?,
             };
-            readonly |= s.geo.ro != 0;
+
             if let Some(active) = best.as_mut() {
-                if active.generation.abs_diff(s.generation) != 1
-                    || active.geo.uuid != s.geo.uuid
-                    || active.geo.policy != s.geo.policy
-                {
-                    return Err(Error::Corrupt);
-                }
-                if s.generation > active.generation {
-                    core::mem::swap(active, &mut s);
-                }
+                order(active, &mut s)?;
                 previous = Some(s.used);
             } else {
                 best = Some(s);
@@ -318,11 +463,15 @@ impl<D: Device> Volume<D> {
         })
     }
 
-    /// Replicate a single fully verified snapshot into the damaged slot.
-    pub fn repair(&mut self) -> Result<()> {
+    pub(super) fn allow_change(&self) -> Result<()> {
         if self.read_only() {
             return Err(Error::ReadOnly);
         }
+        Ok(())
+    }
+    /// Replicate a single fully verified snapshot into the damaged slot.
+    pub fn repair(&mut self) -> Result<()> {
+        self.allow_change()?;
         if self.healthy() {
             return Ok(());
         }
@@ -331,7 +480,9 @@ impl<D: Device> Volume<D> {
             self.current.geo.blocks,
             self.current.slot,
             true,
+            &mut self.readonly,
         )?;
+        self.allow_change()?;
         s.slot = 1 - s.slot;
         s.generation = s.generation.checked_add(1).ok_or(Error::Exhausted)?;
         s.header[4] = s.slot;
@@ -366,62 +517,12 @@ impl<D: Device> Volume<D> {
             writes: Vec::new(),
             data: Vec::new(),
         };
-        let mut scratch = vec![0; geo.unit() - BLOCK];
-        let mut allocated = false;
-        for ((id, index), buf) in dirty {
-            let node = state.edit(id)?;
-            if let Some(old) = node.records.remove(&index) {
-                node.attr.allocated -= old.blocks();
-            }
-            if buf.iter().all(|&b| b == 0) {
-                continue;
-            }
-            let (codec, data) = encode(&buf, geo.policy, &mut scratch)?;
-            let ptr = w.store(data)?;
-            let r = Record {
-                ptr,
-                stored: data.len() as u32,
-                codec,
-            };
-            node.attr.allocated += r.blocks();
-            node.records.insert(index, r);
-            allocated = true;
-        }
+        let allocated = w.records(&mut state, geo, dirty)?;
         let mut used = Map::new(geo.blocks)?;
-        state.validate(geo, &mut used)?;
-        let bytes = state.serialize()?;
-        let mut pages = Vec::new();
-        let mut buf = [0; BLOCK];
-        for (i, page) in bytes.chunks(BLOCK).enumerate() {
-            buf[..page.len()].copy_from_slice(page);
-            buf[page.len()..].fill(0);
-            let p = match self.current.pages.get(i) {
-                Some(p) if p.digest == hash(&buf) => *p,
-                _ => w.store(&buf)?,
-            };
-            used.claim(p.block, 1)?;
-            pages.push(p);
-        }
-        let mut head = Pointer {
-            block: 0,
-            digest: [0; 32],
-        };
-        for chunk in pages.chunks(POINTERS).rev() {
-            buf.fill(0);
-            set_pointer(&mut buf, 0, head);
-            for (i, &p) in chunk.iter().enumerate() {
-                set_pointer(&mut buf, (i + 1) * 40, p);
-            }
-            head = w.store(&buf)?;
-            used.claim(head.block, 1)?;
-        }
-        if (allocated || state.nodes.len() > self.current.state.nodes.len())
-            && w.free.free() < (pages.len() + pages.len().div_ceil(POINTERS)) as u64
-        {
-            return Err(Error::Exhausted);
-        }
-        used.cursor = w.free.cursor;
-        w.drain()?;
+        let bytes = state.checked_bytes(geo, &mut used)?;
+        let pages = w.pages(&bytes, &self.current.pages, &mut used)?;
+        let grew = allocated || state.nodes.len() > self.current.state.nodes.len();
+        let head = w.index(&pages, &mut used, grew)?;
         let mut next = Snapshot {
             generation,
             slot: 1 - self.current.slot,

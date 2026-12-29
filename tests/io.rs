@@ -362,3 +362,42 @@ fn empty_and_backpressured_queues() {
     }
     assert!(FreshExtent::new(1, 0).is_err());
 }
+
+#[test]
+fn sequential_driver_lifecycle() {
+    fn done(run: Run) -> agefs::Result<()> {
+        if run.block == 2 {
+            Err(Error::Io)
+        } else {
+            Ok(())
+        }
+    }
+    let mut z = Zone::reported(0, 4, 0, 2).unwrap();
+    let mut send = |req: &[Write], driver: Limits| z.append(req, driver, done);
+    let limits = Limits::SMR;
+    assert_eq!(send(&[], limits), Ok(Batch::default()));
+    assert_eq!(send(&[write(2)], limits), Err(Error::Invalid));
+    assert_eq!(
+        send(
+            &[Write {
+                blocks: 5,
+                ..write(0)
+            }],
+            limits
+        ),
+        Err(Error::Exhausted)
+    );
+    assert_eq!(
+        send(&[write(0)], Limits { depth: 0, ..limits }),
+        Ok(Batch::default())
+    );
+    assert_eq!(send(&[write(0)], limits), Err(Error::Invalid));
+    assert_eq!(
+        send(&[write(0), write(1), write(2)], limits)
+            .unwrap()
+            .consumed,
+        2
+    );
+    assert_eq!(send(&[write(2), write(3)], limits), Err(Error::Io));
+    assert_eq!(send(&[write(2)], limits), Err(Error::Io));
+}

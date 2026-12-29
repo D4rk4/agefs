@@ -108,9 +108,14 @@ impl<'a, D: Device> Session<'a, D> {
         let text = text.strip_prefix('\\').ok_or(Error::Invalid)?;
         let mut components = text.rsplitn(2, '\\');
         let (base, name) = parts(components.next().unwrap())?;
+        let (owner, path) = self.resolve_owner(components.next(), base)?;
+        let (name, id) = self.data(owner, name)?;
+        Ok((Target { owner, path, name }, id))
+    }
+    fn resolve_owner(&self, parent: Option<&str>, base: &str) -> Result<(u64, Vec<u8>)> {
         let mut owner = ROOT;
         let mut path = Vec::new();
-        let dirs = components.next().into_iter().flat_map(|s| s.split('\\'));
+        let dirs = parent.into_iter().flat_map(|s| s.split('\\'));
         for component in dirs.chain(core::iter::once(base)) {
             if component.contains(':') {
                 return Err(Error::Invalid.into());
@@ -121,8 +126,7 @@ impl<'a, D: Device> Session<'a, D> {
             path.extend_from_slice(raw);
             owner = id;
         }
-        let (name, id) = self.data(owner, name)?;
-        Ok((Target { owner, path, name }, id))
+        Ok((owner, path))
     }
     fn data(&self, owner: u64, name: &str) -> Result<(Vec<u8>, Option<u64>)> {
         if name.is_empty() {
@@ -251,16 +255,7 @@ impl<'a, D: Device> Session<'a, D> {
         let all = self.last(owner, key);
         let stream = data != owner && self.last(data, key);
         if all || stream {
-            let pending = &self.pending;
-            self.fs.transaction(now, |tx| {
-                if stream {
-                    tx.remove_stream(owner, &pending[&data].name)?;
-                }
-                if all {
-                    tx.remove(&pending[&owner].path, false)?;
-                }
-                Ok(())
-            })?;
+            self.unlink(owner, data, stream, all, now)?;
             if stream {
                 self.pending.remove(&data);
             }
@@ -269,6 +264,19 @@ impl<'a, D: Device> Session<'a, D> {
             }
         }
         self.handles.remove(&key);
+        Ok(())
+    }
+    fn unlink(&mut self, owner: u64, data: u64, stream: bool, all: bool, now: i64) -> Result<()> {
+        let pending = &self.pending;
+        self.fs.transaction(now, |tx| {
+            if stream {
+                tx.remove_stream(owner, &pending[&data].name)?;
+            }
+            if all {
+                tx.remove(&pending[&owner].path, false)?;
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 }

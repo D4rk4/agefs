@@ -47,6 +47,13 @@ impl Map {
     pub fn free(&self) -> u64 {
         self.free
     }
+    fn next_cursor(&self, end: u64) -> u64 {
+        if end == self.blocks {
+            2
+        } else {
+            end
+        }
+    }
     pub fn take(&mut self, count: u64) -> Result<u64> {
         if self.free < count || count == 0 {
             return Err(Error::Exhausted);
@@ -65,11 +72,7 @@ impl Map {
                     continue;
                 }
                 self.claim(p, count)?;
-                self.cursor = if p + count == self.blocks {
-                    2
-                } else {
-                    p + count
-                };
+                self.cursor = self.next_cursor(p + count);
                 return Ok(p);
             }
         }

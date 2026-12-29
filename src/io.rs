@@ -22,6 +22,9 @@ pub struct Limits {
 }
 
 impl Limits {
+    pub(crate) fn usable(self) -> bool {
+        self.blocks > 0 && self.segments > 0
+    }
     pub const WYSE: Self = Self {
         depth: 4,
         blocks: 16,
@@ -74,6 +77,22 @@ pub struct Batch {
     pub flush: bool,
 }
 
+impl Write {
+    fn follows(&self, tail: &Run, limits: Limits) -> bool {
+        tail.block + u64::from(tail.blocks) == self.block
+            && tail.segments < limits.segments
+            && self.blocks <= limits.blocks - tail.blocks
+    }
+    fn check(&self, limits: Limits) -> Result<()> {
+        if self.blocks == 0
+            || self.blocks > limits.blocks
+            || self.block.checked_add(self.blocks.into()).is_none()
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+}
 /// Return one immediately dispatchable prefix. No sorting, locks, heap or
 /// timer. A zero command count means no input or no available queue credits.
 /// On error discard the output. The caller coordinates cross-queue barriers.
@@ -83,25 +102,16 @@ pub fn plan(input: &[Write], output: &mut [Run], limits: Limits) -> Result<Batch
     if capacity == 0 {
         return Ok(batch);
     }
-    if limits.blocks == 0 || limits.segments == 0 {
+    if !limits.usable() {
         return Err(Error::Invalid);
     }
     for w in input {
         let last = batch.commands.checked_sub(1).map(|i| &mut output[i]);
-        let merge = last.filter(|tail| {
-            tail.block + u64::from(tail.blocks) == w.block
-                && tail.segments < limits.segments
-                && w.blocks <= limits.blocks - tail.blocks
-        });
+        let merge = last.filter(|tail| w.follows(tail, limits));
         if merge.is_none() && batch.commands == capacity {
             break;
         }
-        if w.blocks == 0
-            || w.blocks > limits.blocks
-            || w.block.checked_add(w.blocks.into()).is_none()
-        {
-            return Err(Error::Invalid);
-        }
+        w.check(limits)?;
         if let Some(tail) = merge {
             tail.blocks += w.blocks;
             tail.segments += 1;

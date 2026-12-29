@@ -395,3 +395,65 @@ fn fixed_banks_never_overwrite_a_sequential_zone() {
         );
     }
 }
+
+#[test]
+fn bounds_and_legacy_shape_errors() {
+    let mut disk = two_generations();
+    assert_eq!(disk.submit(&[], &[1]), Err(Error::Invalid));
+    let cmd = [io::Run {
+        block: 33,
+        blocks: 1,
+        segments: 1,
+    }];
+    assert_eq!(disk.submit(&cmd, &[0; BLOCK - 1]), Err(Error::Invalid));
+    assert_eq!(disk.submit(&cmd, &[33; BLOCK]), Ok(()));
+    assert_eq!(disk.0[33 * BLOCK], 33);
+    for n in [0, 1, BLOCK - 1, BLOCK + 1, MAX + BLOCK] {
+        assert_eq!(
+            encode(&vec![1; n], Policy::Off, &mut []),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            decode(Codec::Raw, &[], &mut vec![0; n]),
+            Err(Error::Invalid)
+        );
+    }
+    assert_eq!(
+        encode(&[1; BLOCK], Policy::Zle, &mut []).unwrap().0,
+        Codec::Raw
+    );
+    for (codec, data) in [
+        (Codec::Hole, vec![1]),
+        (Codec::Raw, vec![]),
+        (Codec::Zle, vec![128]),
+        (Codec::Zle, vec![0xff; 65]),
+        (Codec::Zstd, vec![]),
+    ] {
+        assert_eq!(
+            decode(codec, &data, &mut [0; 2 * BLOCK]),
+            Err(Error::Invalid)
+        );
+    }
+    for (offset, bytes) in [
+        (5, vec![0]),
+        (16, vec![0; 4]),
+        (20, vec![0; 4]),
+        (4, vec![1]),
+        (4, vec![2]),
+    ] {
+        let mut bad = disk.clone();
+        patch_latest(&mut bad, offset, &bytes);
+        assert_eq!(read(&mut bad).unwrap().1, 1);
+    }
+    patch_latest(&mut disk, 4, &[2]);
+    patch_latest(&mut disk, 16, &8192u32.to_le_bytes());
+    patch_latest(&mut disk, 20, &1u32.to_le_bytes());
+    patch_latest(&mut disk, 24, &integrity::portable(&[2]));
+    assert_eq!(
+        mount(&mut disk, &mut [0; 8192], &mut [0; 4096], &mut [0; BLOCK])
+            .unwrap()
+            .0
+            .generation(),
+        1
+    );
+}
